@@ -199,6 +199,16 @@ class TestExportersCore(unittest.TestCase):
     def test_jwcad_text_sanitization(self):
         self.assertEqual(exporters._sanitize_jwcad_text('幅"100"\r'), "幅”100”")
 
+    def test_icon_ico_is_valid_windows_ico(self):
+        ico_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "icon.ico")
+        with open(ico_path, "rb") as f:
+            data = f.read()
+        self.assertGreater(len(data), 22)
+        # 正規 Windows ICO ヘッダ (reserved=0, type=1)
+        self.assertEqual(data[:4], b"\x00\x00\x01\x00")
+        count = int.from_bytes(data[4:6], "little")
+        self.assertGreaterEqual(count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
