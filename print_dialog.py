@@ -153,7 +153,7 @@ class CustomPrintPreviewDialog(QDialog):
         main_layout.addWidget(left_panel)
         main_layout.addLayout(right_layout, stretch=1)
 
-        # シグナル接続
+        # シグナル接続（ラジオボタンは ON になった時だけ再描画して2重描画を防止）
         self.radio_custom.toggled.connect(self.spin_scale.setEnabled)
         for w in (
             self.printer_combo,
@@ -165,18 +165,23 @@ class CustomPrintPreviewDialog(QDialog):
             self.radio_view,
             self.radio_sel,
             self.radio_auto,
+            self.radio_custom,
             self.spin_scale,
         ):
             if isinstance(w, QComboBox):
                 w.currentIndexChanged.connect(self.update_preview)
             elif isinstance(w, QRadioButton):
-                w.toggled.connect(self.update_preview)
+                w.toggled.connect(self._on_radio_toggled)
             elif isinstance(w, QDoubleSpinBox):
                 w.valueChanged.connect(self.update_preview)
 
         self.btn_print.clicked.connect(self.do_print)
         self.btn_cancel.clicked.connect(self.reject)
         self.update_preview()
+
+    def _on_radio_toggled(self, checked: bool):
+        if checked:
+            self.update_preview()
 
     def update_printer_settings(self):
         printer_info = self.printer_combo.currentData()
@@ -254,17 +259,20 @@ class CustomPrintPreviewDialog(QDialog):
 
             rect = QRectF(print_rect).adjusted(-10, -10, 10, 10)
             painter = QPainter(printer)
+            if not painter.isActive():
+                raise RuntimeError("プリンタの描画を開始できませんでした。プリンタの状態を確認してください。")
             try:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 page_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+                painter.setClipRect(QRectF(page_rect))
                 if self.radio_auto.isChecked():
                     scene.render(painter, QRectF(page_rect), rect, Qt.AspectRatioMode.KeepAspectRatio)
                 else:
                     dpi_x = max(1, self.main_window.logicalDpiX())
                     sc = (self.spin_scale.value() / 100.0) * (printer.resolution() / dpi_x)
                     sw, sh = rect.width() * sc, rect.height() * sc
-                    tx = page_rect.left() + max(0.0, (page_rect.width() - sw) / 2.0)
-                    ty = page_rect.top() + max(0.0, (page_rect.height() - sh) / 2.0)
+                    tx = page_rect.left() + (page_rect.width() - sw) / 2.0
+                    ty = page_rect.top() + (page_rect.height() - sh) / 2.0
                     scene.render(painter, QRectF(tx, ty, sw, sh), rect, Qt.AspectRatioMode.KeepAspectRatio)
             finally:
                 painter.end()

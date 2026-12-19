@@ -5,13 +5,13 @@ import os
 import sys
 import uuid
 
-from PyQt6.QtCore import Qt, QPointF, QTranslator, QLibraryInfo, pyqtSignal
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QCursor, QIcon, QKeySequence, QUndoStack
+from PyQt6.QtCore import Qt, QPointF, QTranslator, QLibraryInfo, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QActionGroup, QColor, QCursor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut, QUndoStack
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QToolBar, QFileDialog, QMessageBox,
     QGraphicsItemGroup, QColorDialog, QLabel, QWidget, QVBoxLayout,
     QHBoxLayout, QComboBox, QDoubleSpinBox, QGraphicsView,
-    QDockWidget, QInputDialog, QFrame, QScrollArea, QSizePolicy
+    QDockWidget, QFrame, QScrollArea, QSizePolicy, QLineEdit, QPushButton
 )
 
 import qtawesome as qta
@@ -24,7 +24,7 @@ from graphics import (
     WaypointItem, EdgeItem, NodeGroupItem, FlowchartScene
 )
 from print_dialog import CustomPrintPreviewDialog
-from help_dialog import HelpDialog
+from help_dialog import HelpDialog, AboutDialog, ShapePreviewWidget
 from exporters import (
     compute_auto_layout, export_excel_spec, import_drawio_data,
     export_drawio_file, build_jwcad_text, export_scene_visual
@@ -84,43 +84,29 @@ def install_japanese_translator(app: QApplication):
 
 
 class LegendCardButton(QFrame):
-    """クリックで対応する図形配置ツールに切り替えられる解説カード"""
+    """クリックで対応する図形配置ツールに切り替えられる解説カード（実図形プレビュー・選択ハイライト付き）"""
 
     clicked = pyqtSignal()
 
-    def __init__(self, icon_name: str, title: str, desc: str, accent_bg: str, accent_border: str, on_click):
+    def __init__(self, shape_key: str, title: str, desc: str, accent_bg: str, accent_border: str, on_click):
         super().__init__()
         self._pressed = False
+        self._active = False
+        self._accent_bg = accent_bg
+        self._accent_border = accent_border
         self.setObjectName("LegendCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        self.setStyleSheet(
-            "QFrame#LegendCard {"
-            "  background-color: #FFFFFF;"
-            "  border: 1px solid #E2E8F0;"
-            "  border-radius: 8px;"
-            "}"
-            "QFrame#LegendCard:hover {"
-            f"  background-color: {accent_bg};"
-            f"  border: 1px solid {accent_border};"
-            "}"
-        )
+        self._apply_card_style()
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
-        icon_box = QLabel()
-        icon_box.setFixedSize(34, 34)
-        icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_box.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        icon_box.setStyleSheet(
-            f"background-color: {accent_bg}; border: 1px solid {accent_border}; border-radius: 6px;"
-        )
-        icon_box.setPixmap(qta.icon(icon_name, color=accent_border).pixmap(18, 18))
-        layout.addWidget(icon_box, 0, Qt.AlignmentFlag.AlignTop)
+        preview_box = ShapePreviewWidget(shape_key, width=48, height=36)
+        layout.addWidget(preview_box, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_layout = QVBoxLayout()
         txt_layout.setContentsMargins(0, 0, 0, 0)
@@ -143,6 +129,33 @@ class LegendCardButton(QFrame):
         layout.addLayout(txt_layout, 1)
 
         self.clicked.connect(on_click)
+
+    def _apply_card_style(self):
+        if self._active:
+            self.setStyleSheet(
+                "QFrame#LegendCard {"
+                f"  background-color: {self._accent_bg};"
+                f"  border: 2px solid {self._accent_border};"
+                "  border-radius: 8px;"
+                "}"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#LegendCard {"
+                "  background-color: #FFFFFF;"
+                "  border: 1px solid #E2E8F0;"
+                "  border-radius: 8px;"
+                "}"
+                "QFrame#LegendCard:hover {"
+                f"  background-color: {self._accent_bg};"
+                f"  border: 1px solid {self._accent_border};"
+                "}"
+            )
+
+    def set_active(self, active: bool):
+        if self._active != active:
+            self._active = active
+            self._apply_card_style()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -171,10 +184,15 @@ class MainWindow(QMainWindow):
         self.is_light_theme = True  # 常にライトモード固定
         self.default_node_w = 100.0
         self.default_node_h = 50.0
+        self.saved_default_routing = "orthogonal"
+        self.recent_files = []
+        self._legend_cards = {}
+        self._search_matches = []
         self._last_search_query = ""
         self._last_search_index = -1
 
         self.undo_stack = QUndoStack(self)
+        self.undo_stack.setUndoLimit(80)
         self.undo_stack.cleanChanged.connect(self.update_window_title)
         self.last_state = {"nodes": [], "edges": [], "groups": []}
 
@@ -182,7 +200,17 @@ class MainWindow(QMainWindow):
         self.scene.setSceneRect(-2000, -2000, 4000, 4000)
 
         self.view = FlowchartView(self.scene)
-        self.setCentralWidget(self.view)
+
+        # 中央コンテナ（非表示の連続検索バー + キャンバスビュー）
+        central_container = QWidget()
+        central_layout = QVBoxLayout(central_container)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        self.search_bar = self._build_search_bar()
+        self.search_bar.hide()
+        central_layout.addWidget(self.search_bar)
+        central_layout.addWidget(self.view, 1)
+        self.setCentralWidget(central_container)
 
         icon_path = resource_path("icon.ico")
         if os.path.exists(icon_path):
@@ -195,14 +223,71 @@ class MainWindow(QMainWindow):
         self.init_statusbar()
         self.load_settings()
         self.apply_icons()
+        self._update_recent_files_menu()
 
         self.scene.selectionChanged.connect(self.on_selection_changed)
         self.on_selection_changed()
+
+        # 自動バックアップ用タイマー（60秒ごとに未保存作業を退避）
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setInterval(60_000)
+        self._autosave_timer.timeout.connect(self._write_autosave_backup)
+        self._autosave_timer.start()
 
         self.update_window_title()
         self.statusBar().showMessage(
             "準備完了: 図形の配置・接続・ダブルクリックで編集（中ボタンまたはスペースキー＋ドラッグで画面移動）"
         )
+        # 起動直後に前回強制終了時の自動バックアップ復旧を確認
+        QTimer.singleShot(250, self._check_autosave_recovery)
+
+    def _build_search_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setStyleSheet(
+            "QFrame { background-color: #FFFFFF; border-bottom: 1px solid #CBD5E1; }"
+        )
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(6)
+
+        lbl_ic = QLabel()
+        lbl_ic.setPixmap(qta.icon("fa5s.search", color="#475569").pixmap(14, 14))
+        lbl_ic.setStyleSheet("border: none;")
+        layout.addWidget(lbl_ic)
+
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("図形・線の文字を検索 (Enter: 次へ / Esc: 閉じる)")
+        self.ed_search.setFixedWidth(280)
+        self.ed_search.textChanged.connect(self._on_search_text_changed)
+        self.ed_search.returnPressed.connect(lambda: self._navigate_search(1))
+        layout.addWidget(self.ed_search)
+
+        self.lbl_search_count = QLabel("0件")
+        self.lbl_search_count.setStyleSheet("color: #64748B; font-size: 12px; padding: 0 6px; border: none;")
+        layout.addWidget(self.lbl_search_count)
+
+        btn_prev = QPushButton("前へ")
+        btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_prev.clicked.connect(lambda: self._navigate_search(-1))
+        btn_next = QPushButton("次へ")
+        btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_next.clicked.connect(lambda: self._navigate_search(1))
+        btn_close = QPushButton("閉じる")
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.clicked.connect(self._close_search_bar)
+
+        layout.addWidget(btn_prev)
+        layout.addWidget(btn_next)
+        layout.addStretch()
+        layout.addWidget(btn_close)
+
+        sc_prev_ret = QShortcut(QKeySequence("Shift+Return"), self.ed_search)
+        sc_prev_ret.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc_prev_ret.activated.connect(lambda: self._navigate_search(-1))
+        sc_prev_ent = QShortcut(QKeySequence("Shift+Enter"), self.ed_search)
+        sc_prev_ent.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc_prev_ent.activated.connect(lambda: self._navigate_search(-1))
+        return bar
 
     # --- 日本語ボタン付きのメッセージダイアログ共通ヘルパー ---
 
@@ -263,6 +348,169 @@ class MainWindow(QMainWindow):
 
     def get_config_path(self) -> str:
         return os.path.join(os.path.expanduser("~"), "FlowchartCreationMiya", "settings.json")
+
+    def get_autosave_path(self) -> str:
+        return os.path.join(os.path.expanduser("~"), "FlowchartCreationMiya", "autosave_backup.json")
+
+    def _write_autosave_backup(self):
+        """未保存の変更がある場合、クラッシュ復旧用のバックアップを安全に一時保存する"""
+        if self.undo_stack.isClean():
+            return
+        data = self.get_scene_json()
+        if not data.get("nodes"):
+            return
+        backup_path = self.get_autosave_path()
+        tmp_path = backup_path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+            payload = {
+                "source_filepath": self.current_filepath,
+                "saved_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "scene": data,
+            }
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp_path, backup_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+
+    def _clear_autosave_backup(self):
+        backup_path = self.get_autosave_path()
+        if os.path.exists(backup_path):
+            try:
+                os.remove(backup_path)
+            except Exception:
+                pass
+
+    def _check_autosave_recovery(self):
+        backup_path = self.get_autosave_path()
+        if not os.path.exists(backup_path):
+            return
+        try:
+            with open(backup_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            scene_data = payload.get("scene") if isinstance(payload, dict) else None
+            if not isinstance(scene_data, dict) or not scene_data.get("nodes"):
+                self._clear_autosave_backup()
+                return
+            saved_at = payload.get("saved_at", "不明")
+            src_fp = payload.get("source_filepath")
+            file_note = f"\n対象ファイル: {os.path.basename(src_fp)}" if src_fp else ""
+            if self._ask_yes_no(
+                "自動バックアップの復元",
+                f"前回の作業中に保存された自動バックアップが見つかりました（{saved_at}）。{file_note}\n"
+                "この状態から作業を復元しますか？",
+            ):
+                self.undo_stack.clear()
+                self.last_state = {"nodes": [], "edges": [], "groups": []}
+                self.load_scene_json(scene_data, clear_scene=True, generate_new_ids=False, is_undo_redo=True)
+                self.current_filepath = src_fp if (src_fp and os.path.exists(src_fp)) else None
+                self.push_undo_state("自動バックアップから復元")
+                self.update_window_title()
+                self.zoom_fit()
+                self.statusBar().showMessage("自動バックアップから図面を復元しました", 5000)
+            else:
+                self._clear_autosave_backup()
+        except Exception:
+            self._clear_autosave_backup()
+
+    def _add_recent_file(self, path: str):
+        if not path:
+            return
+        norm = os.path.normpath(path)
+        self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(norm)]
+        self.recent_files.insert(0, norm)
+        self.recent_files = self.recent_files[:8]
+        self._update_recent_files_menu()
+        self._persist_recent_files()
+
+    def _persist_recent_files(self):
+        """最近使ったファイル履歴だけを既存の settings.json に安全に追記保存する"""
+        config_path = self.get_config_path()
+        settings = {}
+        if os.path.exists(config_path):
+            try:
+                with open(config_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    settings = loaded
+            except Exception:
+                settings = {}
+        settings["recent_files"] = list(self.recent_files)
+        try:
+            os.makedirs(os.path.dirname(config_path), exist_ok=True)
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=4, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _update_recent_files_menu(self):
+        if not hasattr(self, "recent_menu"):
+            return
+        self.recent_menu.clear()
+        if not self.recent_files:
+            empty_act = QAction("（履歴なし）", self)
+            empty_act.setEnabled(False)
+            self.recent_menu.addAction(empty_act)
+            return
+        for idx, path in enumerate(self.recent_files, 1):
+            label = f"&{idx}. {os.path.basename(path)}   ({path})"
+            act = QAction(label, self)
+            act.triggered.connect(lambda _chk=False, p=path: self._open_recent_file(p))
+            self.recent_menu.addAction(act)
+        self.recent_menu.addSeparator()
+        act_clear = QAction("履歴をクリア", self)
+        act_clear.triggered.connect(self._clear_recent_files)
+        self.recent_menu.addAction(act_clear)
+
+    def _open_recent_file(self, path: str):
+        if not os.path.exists(path):
+            self._show_warning("ファイルが見つかりません", f"指定されたファイルは移動または削除されています:\n{path}")
+            self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(path)]
+            self._update_recent_files_menu()
+            self._persist_recent_files()
+            return
+        if path.lower().endswith((".xml", ".drawio")):
+            self.import_drawio(path)
+        else:
+            self.load_json(path)
+
+    def _clear_recent_files(self):
+        self.recent_files = []
+        self._update_recent_files_menu()
+        self._persist_recent_files()
+
+    def _make_color_swatch_icon(self, icon_name: str, swatch_color: QColor) -> QIcon:
+        """ボタンアイコンの下部に現在色スウォッチを重ねた見やすいアイコンを生成する"""
+        base_pm = qta.icon(icon_name, color=LIGHT_ICON_COLOR).pixmap(18, 18)
+        canvas = QPixmap(20, 20)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        try:
+            painter.drawPixmap(1, 0, base_pm.scaled(18, 15, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            c = swatch_color if (swatch_color and swatch_color.isValid()) else QColor("#CBD5E1")
+            if c.alpha() == 0:
+                painter.setPen(QColor("#94A3B8"))
+                painter.setBrush(QColor("#FFFFFF"))
+            else:
+                painter.setPen(QColor("#64748B"))
+                painter.setBrush(c)
+            painter.drawRect(1, 15, 17, 4)
+        finally:
+            painter.end()
+        return QIcon(canvas)
+
+    def _update_color_action_swatches(self, bg_color: QColor, text_color: QColor, line_color: QColor):
+        if hasattr(self, "act_bg_color"):
+            self.act_bg_color.setIcon(self._make_color_swatch_icon("fa5s.fill-drip", bg_color))
+        if hasattr(self, "act_text_color"):
+            self.act_text_color.setIcon(self._make_color_swatch_icon("fa5s.font", text_color))
+        if hasattr(self, "act_line_color"):
+            self.act_line_color.setIcon(self._make_color_swatch_icon("fa5s.pen", line_color))
 
     def get_default_node_size(self):
         return (self.default_node_w, self.default_node_h)
@@ -335,18 +583,20 @@ class MainWindow(QMainWindow):
             return
 
         config_path = self.get_config_path()
+        self.saved_default_routing = self.cb_routing.currentData() or "orthogonal"
         settings = {
             "dxf_ver": self.cb_dxf_ver.currentIndex(),
             "font": self.get_current_font_family(),
             "line_width": self.cb_width.currentText(),
             "line_style": self.cb_style.currentData() or "solid",
-            "routing": self.cb_routing.currentData() or "orthogonal",
+            "routing": self.saved_default_routing,
             "arrow": self.cb_arrow.currentIndex(),
             "node_w": self.default_node_w,
             "node_h": self.default_node_h,
             "font_size": self.cb_font_size.currentText(),
             "draw_grid": self.scene.draw_grid,
             "snap_enabled": self.scene.snap_enabled,
+            "recent_files": list(self.recent_files),
         }
 
         try:
@@ -366,33 +616,53 @@ class MainWindow(QMainWindow):
         try:
             with open(config_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
+            if not isinstance(settings, dict):
+                return
 
-            if "dxf_ver" in settings and 0 <= settings["dxf_ver"] < self.cb_dxf_ver.count():
-                self.cb_dxf_ver.setCurrentIndex(settings["dxf_ver"])
-            if "font" in settings:
+            dxf_ver = settings.get("dxf_ver")
+            if isinstance(dxf_ver, int) and 0 <= dxf_ver < self.cb_dxf_ver.count():
+                self.cb_dxf_ver.setCurrentIndex(dxf_ver)
+            if isinstance(settings.get("font"), str):
                 self._select_font_family(settings["font"])
             if "line_width" in settings:
-                self.cb_width.setCurrentText(str(settings["line_width"]))
+                lw_str = str(settings["line_width"])
+                if self.cb_width.findText(lw_str) >= 0:
+                    self.cb_width.setCurrentText(lw_str)
             if "line_style" in settings:
                 self._select_line_style(settings["line_style"])
             if "routing" in settings:
                 self._select_routing(settings["routing"], legacy_default_to_orthogonal=True)
-            if "arrow" in settings and 0 <= settings["arrow"] < self.cb_arrow.count():
-                self.cb_arrow.setCurrentIndex(settings["arrow"])
-            if "node_w" in settings:
-                self.default_node_w = float(settings["node_w"])
-                self.sb_node_w.setValue(self.default_node_w)
-            if "node_h" in settings:
-                self.default_node_h = float(settings["node_h"])
-                self.sb_node_h.setValue(self.default_node_h)
+                self.saved_default_routing = self.cb_routing.currentData() or "orthogonal"
+            arrow = settings.get("arrow")
+            if isinstance(arrow, int) and 0 <= arrow < self.cb_arrow.count():
+                self.cb_arrow.setCurrentIndex(arrow)
+            try:
+                if "node_w" in settings:
+                    w_val = max(40.0, min(1000.0, float(settings["node_w"])))
+                    self.default_node_w = w_val
+                    self.sb_node_w.setValue(w_val)
+            except (TypeError, ValueError):
+                pass
+            try:
+                if "node_h" in settings:
+                    h_val = max(30.0, min(1000.0, float(settings["node_h"])))
+                    self.default_node_h = h_val
+                    self.sb_node_h.setValue(h_val)
+            except (TypeError, ValueError):
+                pass
             if "font_size" in settings:
-                self.cb_font_size.setCurrentText(str(settings["font_size"]))
+                fs_str = str(settings["font_size"])
+                if self.cb_font_size.findText(fs_str) >= 0:
+                    self.cb_font_size.setCurrentText(fs_str)
             if "draw_grid" in settings:
                 self.scene.draw_grid = bool(settings["draw_grid"])
                 self.act_grid.setChecked(self.scene.draw_grid)
             if "snap_enabled" in settings:
                 self.scene.snap_enabled = bool(settings["snap_enabled"])
                 self.act_snap.setChecked(self.scene.snap_enabled)
+            recent = settings.get("recent_files")
+            if isinstance(recent, list):
+                self.recent_files = [str(p) for p in recent if isinstance(p, str)][:8]
         except Exception as e:
             print(f"設定の読み込みに失敗しました: {e}")
         finally:
@@ -420,6 +690,7 @@ class MainWindow(QMainWindow):
             self.cb_width.setCurrentText("2")
             self.cb_style.setCurrentIndex(0)
             self._select_routing("orthogonal")
+            self.saved_default_routing = "orthogonal"
             self.cb_arrow.setCurrentIndex(1)
             self.default_node_w = 100.0
             self.default_node_h = 50.0
@@ -429,6 +700,7 @@ class MainWindow(QMainWindow):
             self.act_grid.setChecked(True)
             self.scene.snap_enabled = True
             self.act_snap.setChecked(True)
+            self.view.resetCachedContent()
             self.scene.update()
         finally:
             self._set_style_controls_blocked(False)
@@ -468,6 +740,7 @@ class MainWindow(QMainWindow):
 
     def toggle_grid(self):
         self.scene.draw_grid = self.act_grid.isChecked()
+        self.view.resetCachedContent()
         self.scene.update()
 
     def toggle_snap(self):
@@ -556,24 +829,26 @@ class MainWindow(QMainWindow):
         id_map = {}
 
         for n in data.get("nodes", []):
+            if not isinstance(n, dict):
+                continue
             new_id = str(uuid.uuid4()) if generate_new_ids else n.get("id")
             ntype = n.get("type", "process")
             bg = n.get("bg_color")
             if ntype == "text" and bg in ("#000000", "#00000000"):
                 bg = None
             node = NodeItem(
-                n["x"] + offset_x,
-                n["y"] + offset_y,
+                float(n.get("x", 0.0)) + offset_x,
+                float(n.get("y", 0.0)) + offset_y,
                 n.get("text", ""),
                 ntype,
                 new_id,
                 bg_color=bg,
                 text_color=n.get("text_color"),
-                w=n.get("w", 100),
-                h=n.get("h", 50),
+                w=float(n.get("w", 100)),
+                h=float(n.get("h", 50)),
                 line_color=n.get("line_color"),
-                font_size=n.get("font_size", 9),
-                z_value=n.get("z_value", 0.0),
+                font_size=int(n.get("font_size", 9)),
+                z_value=float(n.get("z_value", 0.0)),
             )
             if n.get("font"):
                 node.set_font_family(n["font"])
@@ -640,6 +915,7 @@ class MainWindow(QMainWindow):
     def push_undo_state(self, description: str):
         new_state = self.get_scene_json()
         if self.last_state != new_state:
+            # last_state は既に独立スナップショットのため old_state に直接渡し、new_state のみ1回 deepcopy
             self.undo_stack.push(SceneStateCommand(self, self.last_state, new_state, description))
             self.last_state = copy.deepcopy(new_state)
 
@@ -674,6 +950,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.confirm_discard_changes():
+            self._clear_autosave_backup()
             event.accept()
         else:
             event.ignore()
@@ -685,6 +962,7 @@ class MainWindow(QMainWindow):
         file_menu = menubar.addMenu("ファイル(&F)")
         file_menu.addAction(self.create_icon_action("fa5s.file", "新規作成(&N)", self.new_file, shortcut="Ctrl+N"))
         file_menu.addAction(self.create_icon_action("fa5s.folder-open", "開く(&O)...", self.load_json, shortcut="Ctrl+O"))
+        self.recent_menu = file_menu.addMenu("最近使ったファイル(&R)")
         file_menu.addAction(self.create_icon_action("fa5s.save", "上書き保存(&S)", self.save_file, shortcut="Ctrl+S"))
         file_menu.addAction(self.create_icon_action("fa5s.file-export", "名前を付けて保存(&A)...", self.save_file_as, shortcut="Ctrl+Shift+S"))
         file_menu.addSeparator()
@@ -751,7 +1029,7 @@ class MainWindow(QMainWindow):
 
         # 配置メニュー
         arr_menu = menubar.addMenu("配置(&A)")
-        act_layout_v = self.create_icon_action("fa5s.sitemap", "★自動階層整列（縦）", lambda: self.auto_layout_networkx("vertical"))
+        act_layout_v = self.create_icon_action("fa5s.sitemap", "自動階層整列（縦）", lambda: self.auto_layout_networkx("vertical"))
         act_layout_h = self.create_icon_action("fa5s.project-diagram", "自動階層整列（横）", lambda: self.auto_layout_networkx("horizontal"))
         arr_menu.addActions([act_layout_v, act_layout_h])
         arr_menu.addSeparator()
@@ -801,18 +1079,16 @@ class MainWindow(QMainWindow):
 
         # ヘルプメニュー
         help_menu = menubar.addMenu("ヘルプ(&H)")
-        help_menu.addAction("使い方(&U)", self.show_usage)
-        help_menu.addAction("バージョン情報(&A)", self.show_about)
+        help_menu.addAction(self.create_icon_action("fa5s.book-open", "使い方(&U)", self.show_usage, shortcut="F1"))
+        help_menu.addAction(self.create_icon_action("fa5s.info-circle", "バージョン情報(&A)", self.show_about))
 
     def show_usage(self):
         dialog = HelpDialog(self, app_version=APP_VERSION)
         dialog.exec()
 
     def show_about(self):
-        self._show_info(
-            "バージョン情報",
-            f"{APP_TITLE}\nフローチャート作成ツール",
-        )
+        dialog = AboutDialog(self, app_version=APP_VERSION, icon_path=resource_path("icon.ico"))
+        dialog.exec()
 
     def init_legend(self):
         self.legend_dock = QDockWidget("図形の解説", self)
@@ -832,17 +1108,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(hint)
 
         items = [
-            ("process", "fa5s.square", "処理", "一般的な作業や工程、計算に使います。長方形で表します。"),
-            ("decision", "fa5s.code-branch", "分岐", "条件によって「はい／いいえ」などが分かれる判断に使います。ひし形で表します。"),
-            ("data", "fa5s.layer-group", "データ", "情報の入出力や受け渡しを示します。平行四辺形で表します。"),
-            ("terminal", "fa5s.capsules", "端子", "処理の開始や終了を示します。カプセル型で表します。"),
-            ("text", "fa5s.font", "テキスト", "図面内に自由に文字を配置します。枠や背景はありません。"),
+            ("process", "処理", "一般的な作業や工程、計算に使います。長方形で表します。"),
+            ("decision", "分岐", "条件によって「はい／いいえ」などが分かれる判断に使います。ひし形の角から線が出ます。"),
+            ("data", "データ", "情報の入出力や受け渡しを示します。平行四辺形で表します。"),
+            ("terminal", "端子", "処理の開始や終了を示します。カプセル型で表します。"),
+            ("text", "テキスト", "図面内に自由に文字を配置します。枠や背景はありません。"),
         ]
 
-        for key, icon, title, desc in items:
+        self._legend_cards = {}
+        for key, title, desc in items:
             bg = NODE_DEFAULT_COLORS.get(key) or "#F1F5F9"
             border = NODE_DEFAULT_LINE_COLORS.get(key, "#334155")
-            card = LegendCardButton(icon, title, desc, bg, border, lambda _chk=False, k=key: self.set_tool(k))
+            card = LegendCardButton(key, title, desc, bg, border, lambda _chk=False, k=key: self.set_tool(k))
+            self._legend_cards[key] = card
             layout.addWidget(card)
 
         layout.addStretch()
@@ -926,50 +1204,63 @@ class MainWindow(QMainWindow):
 
         tb_style = QToolBar("書式")
         self.addToolBar(tb_style)
-        act_bg = self.create_icon_action("fa5s.fill-drip", "背景色", self.change_bg_color, tooltip="選択した図形の背景色を変更")
-        act_fg = self.create_icon_action("fa5s.font", "文字色", self.change_text_color, tooltip="選択した図形の文字色を変更")
-        act_ln = self.create_icon_action("fa5s.pen", "線の色", self.change_line_color, tooltip="選択した図形・線の色を変更")
-        tb_style.addActions([act_bg, act_fg, act_ln])
+        self.act_bg_color = QAction("背景色", self)
+        self.act_bg_color.setToolTip("選択した図形の背景色を変更")
+        self.act_bg_color.triggered.connect(self.change_bg_color)
+        self.act_text_color = QAction("文字色", self)
+        self.act_text_color.setToolTip("選択した図形の文字色を変更")
+        self.act_text_color.triggered.connect(self.change_text_color)
+        self.act_line_color = QAction("線の色", self)
+        self.act_line_color.setToolTip("選択した図形・線の色を変更")
+        self.act_line_color.triggered.connect(self.change_line_color)
+        tb_style.addActions([self.act_bg_color, self.act_text_color, self.act_line_color])
+        self._update_color_action_swatches(QColor("#EBF5FF"), QColor("#1E293B"), QColor("#334155"))
         tb_style.addSeparator()
 
-        tb_style.addWidget(QLabel(" フォント: "))
+        tb_style.addWidget(QLabel(" フォント:"))
         self.cb_font = QComboBox()
+        self.cb_font.setMaximumWidth(120)
         for label, family in FONT_ITEMS:
             self.cb_font.addItem(label, family)
         self.cb_font.currentIndexChanged.connect(self.change_font_family)
         tb_style.addWidget(self.cb_font)
 
         self.cb_font_size = QComboBox()
+        self.cb_font_size.setMaximumWidth(56)
         self.cb_font_size.addItems(["8", "9", "10", "11", "12", "14", "16", "18", "20", "24", "28", "32", "36", "48", "72"])
         self.cb_font_size.setCurrentText("9")
         self.cb_font_size.currentTextChanged.connect(self.change_font_size)
         tb_style.addWidget(self.cb_font_size)
         tb_style.addSeparator()
 
-        tb_style.addWidget(QLabel(" 線幅: "))
+        tb_style.addWidget(QLabel(" 線幅:"))
         self.cb_width = QComboBox()
+        self.cb_width.setMaximumWidth(48)
         self.cb_width.addItems(["1", "2", "3", "4", "5"])
         self.cb_width.setCurrentText("2")
         self.cb_width.currentTextChanged.connect(self.change_edge_style)
         tb_style.addWidget(self.cb_width)
 
-        tb_style.addWidget(QLabel(" 線種: "))
+        tb_style.addWidget(QLabel(" 線種:"))
         self.cb_style = QComboBox()
+        self.cb_style.setMaximumWidth(68)
         for label, style_key in LINE_STYLE_ITEMS:
             self.cb_style.addItem(label, style_key)
         self.cb_style.currentIndexChanged.connect(self.change_edge_style)
         tb_style.addWidget(self.cb_style)
 
-        tb_style.addWidget(QLabel(" ルート: "))
+        tb_style.addWidget(QLabel(" ルート:"))
         self.cb_routing = QComboBox()
+        self.cb_routing.setMaximumWidth(68)
         for label, routing_key in ROUTING_ITEMS:
             self.cb_routing.addItem(label, routing_key)
         self.cb_routing.setCurrentIndex(0)
         self.cb_routing.currentIndexChanged.connect(self.change_edge_style)
         tb_style.addWidget(self.cb_routing)
 
-        tb_style.addWidget(QLabel(" 終端: "))
+        tb_style.addWidget(QLabel(" 終端:"))
         self.cb_arrow = QComboBox()
+        self.cb_arrow.setMaximumWidth(104)
         self.cb_arrow.addItems(["なし", "矢印（終端）", "矢印（始端）", "両矢印"])
         self.cb_arrow.setItemData(0, "none")
         self.cb_arrow.setItemData(1, "end")
@@ -980,8 +1271,9 @@ class MainWindow(QMainWindow):
         tb_style.addWidget(self.cb_arrow)
         tb_style.addSeparator()
 
-        tb_style.addWidget(QLabel(" 幅: "))
+        tb_style.addWidget(QLabel(" 幅:"))
         self.sb_node_w = QDoubleSpinBox()
+        self.sb_node_w.setMaximumWidth(66)
         self.sb_node_w.setRange(40, 1000)
         self.sb_node_w.setSingleStep(20)
         self.sb_node_w.setDecimals(0)
@@ -990,8 +1282,9 @@ class MainWindow(QMainWindow):
         self.sb_node_w.valueChanged.connect(self.on_node_size_ui_changed)
         tb_style.addWidget(self.sb_node_w)
 
-        tb_style.addWidget(QLabel(" 高さ: "))
+        tb_style.addWidget(QLabel(" 高さ:"))
         self.sb_node_h = QDoubleSpinBox()
+        self.sb_node_h.setMaximumWidth(66)
         self.sb_node_h.setRange(30, 1000)
         self.sb_node_h.setSingleStep(10)
         self.sb_node_h.setDecimals(0)
@@ -1001,15 +1294,21 @@ class MainWindow(QMainWindow):
         tb_style.addWidget(self.sb_node_h)
         tb_style.addSeparator()
 
-        act_save_cfg = self.create_icon_action("fa5s.save", "既定値として設定保存", self.save_settings)
+        act_save_cfg = self.create_icon_action(
+            "fa5s.sliders-h", "既定値として設定保存", self.save_settings, tooltip="現在の書式・サイズを既定値として保存"
+        )
         tb_style.addAction(act_save_cfg)
-        act_reset_cfg = self.create_icon_action("fa5s.undo-alt", "設定を初期値に戻す", self.reset_settings)
+        act_reset_cfg = self.create_icon_action(
+            "fa5s.undo-alt", "設定を初期値に戻す", self.reset_settings, tooltip="保存した既定値を初期状態に戻す"
+        )
         tb_style.addAction(act_reset_cfg)
 
     def set_tool(self, tool_name: str):
         self.current_tool = tool_name
         if tool_name in self.tool_actions:
             self.tool_actions[tool_name].setChecked(True)
+        for key, card in self._legend_cards.items():
+            card.set_active(key == tool_name)
 
         if self.scene.source_node:
             self.scene.source_node.set_highlight(False)
@@ -1055,7 +1354,10 @@ class MainWindow(QMainWindow):
                 self.scene.update_preview_node(self.view.mapToScene(v_pos), tool_name)
 
     def cancel_current_action(self):
-        """Escキーで接続中・貼り付け中・配置モードを中止し選択モードに戻す"""
+        """Escキーで検索バー・接続中・貼り付け中・配置モードを中止し選択モードに戻す"""
+        if hasattr(self, "search_bar") and self.search_bar.isVisible():
+            self._close_search_bar()
+            return
         if self.scene.source_node:
             self.scene.source_node.set_highlight(False)
             self.scene.source_node = None
@@ -1066,6 +1368,36 @@ class MainWindow(QMainWindow):
             self.set_tool("select")
         else:
             self.scene.clearSelection()
+
+    def _get_selected_nodes(self, include_grouped: bool = True):
+        """選択中（グループ内子ノードを含む）の NodeItem リストを重複なしで返す"""
+        nodes = []
+        seen = set()
+        for item in self.scene.selectedItems():
+            if isinstance(item, NodeItem) and item not in seen:
+                nodes.append(item)
+                seen.add(item)
+            elif include_grouped and isinstance(item, QGraphicsItemGroup):
+                for child in item.childItems():
+                    if isinstance(child, NodeItem) and child not in seen:
+                        nodes.append(child)
+                        seen.add(child)
+        return nodes
+
+    def _get_selected_font_items(self):
+        """選択中（グループ内子ノードを含む）のフォント変更対象アイテムを返す"""
+        items = []
+        seen = set()
+        for item in self.scene.selectedItems():
+            if isinstance(item, QGraphicsItemGroup):
+                for child in item.childItems():
+                    if hasattr(child, "font_family") and child not in seen:
+                        items.append(child)
+                        seen.add(child)
+            elif hasattr(item, "font_family") and item not in seen:
+                items.append(item)
+                seen.add(item)
+        return items
 
     def sync_size_spinboxes(self, w: float, h: float):
         self.sb_node_w.blockSignals(True)
@@ -1080,14 +1412,22 @@ class MainWindow(QMainWindow):
         if hasattr(self, "lbl_selection"):
             self.lbl_selection.setText(f"選択: {len(sel)}件")
 
-        nodes = [i for i in sel if isinstance(i, NodeItem)]
+        nodes = self._get_selected_nodes(include_grouped=True)
         edges = [i for i in sel if isinstance(i, EdgeItem)]
 
         if nodes:
             node = nodes[0]
             self.sync_size_spinboxes(node.w, node.h)
+            bg_c = node.bg_color
+            txt_c = node.text_color
+            ln_c = node.line_color if node.line_color else node.default_pen.color()
         else:
             self.sync_size_spinboxes(self.default_node_w, self.default_node_h)
+            bg_c = QColor("#EBF5FF")
+            txt_c = QColor("#1E293B")
+            ln_c = edges[0].default_pen.color() if edges else QColor("#334155")
+
+        self._update_color_action_swatches(bg_c, txt_c, ln_c)
 
         if edges:
             e = edges[0]
@@ -1110,7 +1450,7 @@ class MainWindow(QMainWindow):
                 self.cb_routing.blockSignals(False)
                 self.cb_arrow.blockSignals(False)
 
-        font_items = [i for i in sel if hasattr(i, "font_family")]
+        font_items = self._get_selected_font_items()
         if font_items:
             item = font_items[0]
             self.cb_font.blockSignals(True)
@@ -1124,7 +1464,7 @@ class MainWindow(QMainWindow):
 
     def on_node_size_ui_changed(self):
         w, h = self.sb_node_w.value(), self.sb_node_h.value()
-        nodes = [i for i in self.scene.selectedItems() if isinstance(i, NodeItem)]
+        nodes = self._get_selected_nodes(include_grouped=True)
         if nodes:
             changed = False
             for n in nodes:
@@ -1176,39 +1516,83 @@ class MainWindow(QMainWindow):
         self.push_undo_state("複製")
 
     def find_node_text(self):
-        query, ok = QInputDialog.getText(
-            self, "文字を検索", "検索する言葉を入力してください:", text=self._last_search_query
-        )
-        if not ok or not query.strip():
-            return
+        """キャンバス上部の検索バーを開き、図形および線の文字を連続検索できるようにする"""
+        self.search_bar.show()
+        self.ed_search.setFocus()
+        self.ed_search.selectAll()
+        if self.ed_search.text().strip():
+            self._on_search_text_changed(self.ed_search.text())
+
+    def _close_search_bar(self):
+        self.search_bar.hide()
+        self._search_matches = []
+        self._last_search_index = -1
+        self.view.setFocus()
+
+    def _collect_search_matches(self, query: str):
         q = query.strip().lower()
-        nodes = [
-            i for i in self.scene.items()
-            if isinstance(i, NodeItem) and not self.scene.is_transient_item(i) and q in i.raw_text.lower()
-        ]
-        nodes.sort(key=lambda n: (n.scenePos().y(), n.scenePos().x()))
-        if not nodes:
-            self._show_info("検索結果", f"「{query}」に一致する図形は見つかりませんでした。")
+        if not q:
+            return []
+        matches = []
+        for item in self.scene.items():
+            if self.scene.is_transient_item(item):
+                continue
+            if isinstance(item, NodeItem) and not item._is_preview and q in item.raw_text.lower():
+                pos = item.scenePos()
+                matches.append((pos.y(), pos.x(), item))
+            elif isinstance(item, EdgeItem) and item.raw_text and q in item.raw_text.lower():
+                r = item.sceneBoundingRect()
+                matches.append((r.center().y(), r.center().x(), item))
+        matches.sort(key=lambda t: (t[0], t[1]))
+        return [t[2] for t in matches]
+
+    def _on_search_text_changed(self, text: str):
+        self._last_search_query = text
+        self._search_matches = self._collect_search_matches(text)
+        if not self._search_matches:
+            self._last_search_index = -1
+            self.lbl_search_count.setText("0件" if text.strip() else "0件")
             return
+        self._last_search_index = 0
+        self._focus_search_match()
 
-        if q == self._last_search_query.lower():
-            self._last_search_index = (self._last_search_index + 1) % len(nodes)
-        else:
-            self._last_search_query = query
+    def _navigate_search(self, step: int):
+        query = self.ed_search.text()
+        if not query.strip():
+            return
+        self._search_matches = self._collect_search_matches(query)
+        if not self._search_matches:
+            self._last_search_index = -1
+            self.lbl_search_count.setText("0件")
+            self.statusBar().showMessage(f"「{query}」に一致する図形・線は見つかりませんでした", 3000)
+            return
+        if self._last_search_index < 0:
             self._last_search_index = 0
+        else:
+            self._last_search_index = (self._last_search_index + step) % len(self._search_matches)
+        self._focus_search_match()
 
-        target = nodes[self._last_search_index]
+    def _focus_search_match(self):
+        if not (0 <= self._last_search_index < len(self._search_matches)):
+            return
+        target = self._search_matches[self._last_search_index]
         self.scene.clearSelection()
-        target.setSelected(True)
+        if isinstance(target, NodeItem) and target.parentItem() is not None:
+            target.parentItem().setSelected(True)
+        else:
+            target.setSelected(True)
         self.view.centerOn(target)
+        total = len(self._search_matches)
+        self.lbl_search_count.setText(f"{self._last_search_index + 1} / {total}件")
         first_line = target.raw_text.splitlines()[0] if target.raw_text else ""
+        kind = "図形" if isinstance(target, NodeItem) else "線"
         self.statusBar().showMessage(
-            f"検索結果（{self._last_search_index + 1}/{len(nodes)}件目）: {first_line}",
-            5000,
+            f"検索結果（{self._last_search_index + 1}/{total}件目・{kind}）: {first_line}",
+            4000,
         )
 
     def fit_selected_nodes_to_text(self):
-        nodes = [i for i in self.scene.selectedItems() if isinstance(i, NodeItem)]
+        nodes = self._get_selected_nodes(include_grouped=True)
         if not nodes:
             return
         for n in nodes:
@@ -1235,7 +1619,7 @@ class MainWindow(QMainWindow):
             self.push_undo_state("曲がり点をすべて削除")
 
     def change_z_order(self, front: bool = True):
-        nodes = [i for i in self.scene.selectedItems() if isinstance(i, NodeItem)]
+        nodes = self._get_selected_nodes(include_grouped=True)
         if not nodes:
             return
         all_nodes = [i for i in self.scene.items() if isinstance(i, NodeItem) and not self.scene.is_transient_item(i)]
@@ -1259,6 +1643,12 @@ class MainWindow(QMainWindow):
 
         try:
             positions = compute_auto_layout(data, direction=direction)
+            # グループ化されているノードは座標崩れを防ぐため先に解除して整列する
+            for item in list(self.scene.items()):
+                if isinstance(item, QGraphicsItemGroup):
+                    self.scene.destroyItemGroup(item)
+                    self.scene.items_ref.discard(item)
+
             for item in list(self.scene.items()):
                 if isinstance(item, EdgeItem) and not self.scene.is_transient_item(item):
                     item.clear_waypoints()
@@ -1266,8 +1656,17 @@ class MainWindow(QMainWindow):
             for item in self.scene.items():
                 if isinstance(item, NodeItem) and item.node_id in positions:
                     sx, sy = positions[item.node_id]
-                    item.setPos(sx, sy)
+                    item._bypass_grid_snap = True
+                    try:
+                        item.setPos(sx, sy)
+                    finally:
+                        item._bypass_grid_snap = False
                     self.scene.ensure_scene_rect_covers(item.scenePos())
+
+            # 全ノード移動完了後に全エッジを一括再計算（ひし形分岐の角割り当てを最終確定）
+            for item in self.scene.items():
+                if isinstance(item, EdgeItem) and not self.scene.is_transient_item(item):
+                    item.update_position()
 
             self.push_undo_state("自動階層整列")
             self.zoom_fit()
@@ -1312,6 +1711,8 @@ class MainWindow(QMainWindow):
             self.undo_stack.clear()
             self.undo_stack.setClean()
             self.current_filepath = None
+            self._clear_autosave_backup()
+            self._add_recent_file(path)
             self.update_window_title()
             self.zoom_fit()
             self._show_info(
@@ -1392,38 +1793,52 @@ class MainWindow(QMainWindow):
         if len(nodes) < 2:
             return
 
+        # 実際の描画外接矩形（ひし形の +10px 突出を含む）を基準に見た目の端をぴったり揃える
+        def _visual_bounds(n: NodeItem):
+            br = n.path().boundingRect()
+            pos = n.scenePos()
+            return (pos.x() + br.left(), pos.x() + br.right(), pos.y() + br.top(), pos.y() + br.bottom())
+
         if mode == "left":
-            target_left = min(n.scenePos().x() - n.w / 2.0 for n in nodes)
+            target_left = min(_visual_bounds(n)[0] for n in nodes)
             for n in nodes:
+                left = _visual_bounds(n)[0]
                 n._bypass_grid_snap = True
-                n.setPos(target_left + n.w / 2.0, n.scenePos().y())
+                n.setPos(n.scenePos().x() + (target_left - left), n.scenePos().y())
                 n._bypass_grid_snap = False
         elif mode == "right":
-            target_right = max(n.scenePos().x() + n.w / 2.0 for n in nodes)
+            target_right = max(_visual_bounds(n)[1] for n in nodes)
             for n in nodes:
+                right = _visual_bounds(n)[1]
                 n._bypass_grid_snap = True
-                n.setPos(target_right - n.w / 2.0, n.scenePos().y())
+                n.setPos(n.scenePos().x() + (target_right - right), n.scenePos().y())
                 n._bypass_grid_snap = False
         elif mode == "center_x":
             val = sum(n.scenePos().x() for n in nodes) / len(nodes)
             for n in nodes:
-                n.setPos(val, n.scenePos().y())
-        elif mode == "top":
-            target_top = min(n.scenePos().y() - n.h / 2.0 for n in nodes)
-            for n in nodes:
                 n._bypass_grid_snap = True
-                n.setPos(n.scenePos().x(), target_top + n.h / 2.0)
+                n.setPos(val, n.scenePos().y())
+                n._bypass_grid_snap = False
+        elif mode == "top":
+            target_top = min(_visual_bounds(n)[2] for n in nodes)
+            for n in nodes:
+                top = _visual_bounds(n)[2]
+                n._bypass_grid_snap = True
+                n.setPos(n.scenePos().x(), n.scenePos().y() + (target_top - top))
                 n._bypass_grid_snap = False
         elif mode == "bottom":
-            target_bottom = max(n.scenePos().y() + n.h / 2.0 for n in nodes)
+            target_bottom = max(_visual_bounds(n)[3] for n in nodes)
             for n in nodes:
+                bottom = _visual_bounds(n)[3]
                 n._bypass_grid_snap = True
-                n.setPos(n.scenePos().x(), target_bottom - n.h / 2.0)
+                n.setPos(n.scenePos().x(), n.scenePos().y() + (target_bottom - bottom))
                 n._bypass_grid_snap = False
         elif mode == "center_y":
             val = sum(n.scenePos().y() for n in nodes) / len(nodes)
             for n in nodes:
+                n._bypass_grid_snap = True
                 n.setPos(n.scenePos().x(), val)
+                n._bypass_grid_snap = False
         elif mode == "dist_h":
             nodes.sort(key=lambda n: n.scenePos().x())
             min_x, max_x = nodes[0].scenePos().x(), nodes[-1].scenePos().x()
@@ -1444,34 +1859,39 @@ class MainWindow(QMainWindow):
         self.push_undo_state("整列")
 
     def change_bg_color(self):
-        nodes = [i for i in self.scene.selectedItems() if isinstance(i, NodeItem)]
+        nodes = self._get_selected_nodes(include_grouped=True)
         if not nodes:
             return
         c = QColorDialog.getColor(nodes[0].bg_color, self, "背景色を選択")
         if c.isValid():
             for n in nodes:
                 n.set_bg_color(c)
+            self.on_selection_changed()
             self.push_undo_state("背景色を変更")
 
     def change_text_color(self):
-        nodes = [i for i in self.scene.selectedItems() if isinstance(i, NodeItem)]
+        nodes = self._get_selected_nodes(include_grouped=True)
         if not nodes:
             return
         c = QColorDialog.getColor(nodes[0].text_color, self, "文字色を選択")
         if c.isValid():
             for n in nodes:
                 n.set_text_color(c)
+            self.on_selection_changed()
             self.push_undo_state("文字色を変更")
 
     def change_line_color(self):
-        target_items = [i for i in self.scene.selectedItems() if isinstance(i, (NodeItem, EdgeItem))]
+        nodes = self._get_selected_nodes(include_grouped=True)
+        edges = [i for i in self.scene.selectedItems() if isinstance(i, EdgeItem)]
+        target_items = nodes + edges
         if not target_items:
             return
-        initial = target_items[0].line_color if target_items[0].line_color else QColor("#334155")
+        initial = target_items[0].line_color if target_items[0].line_color else target_items[0].default_pen.color()
         c = QColorDialog.getColor(initial, self, "線の色を選択")
         if c.isValid():
             for i in target_items:
                 i.set_line_color(c)
+            self.on_selection_changed()
             self.push_undo_state("線の色を変更")
 
     def change_edge_style(self):
@@ -1516,7 +1936,7 @@ class MainWindow(QMainWindow):
 
         for wp in wps:
             if wp.edge not in edges:
-                wp.edge.remove_waypoint(wp)
+                wp.edge.remove_waypoint(wp, push_undo=False)
 
         affected_nodes = set()
         for e in edges:
@@ -1553,29 +1973,27 @@ class MainWindow(QMainWindow):
         self.push_undo_state("削除")
 
     def change_font_family(self):
-        items = self.scene.selectedItems()
+        items = self._get_selected_font_items()
         if not items:
             return
         family = self.get_current_font_family()
         changed = False
         for item in items:
-            if hasattr(item, "set_font_family"):
-                item.set_font_family(family)
-                changed = True
+            item.set_font_family(family)
+            changed = True
         if changed:
             self.push_undo_state("フォントを変更")
 
     def change_font_size(self):
-        items = self.scene.selectedItems()
+        items = self._get_selected_font_items()
         size_text = self.cb_font_size.currentText()
         if not items or not size_text:
             return
         size = int(size_text)
         changed = False
         for item in items:
-            if hasattr(item, "set_font_size"):
-                item.set_font_size(size)
-                changed = True
+            item.set_font_size(size)
+            changed = True
         if changed:
             self.push_undo_state("文字サイズを変更")
 
@@ -1599,8 +2017,9 @@ class MainWindow(QMainWindow):
         self.undo_stack.setClean()
         self.last_state = {"nodes": [], "edges": [], "groups": []}
         self.current_filepath = None
+        self._clear_autosave_backup()
         self.cb_routing.blockSignals(True)
-        self._select_routing("orthogonal")
+        self._select_routing(self.saved_default_routing)
         self.cb_routing.blockSignals(False)
         self.update_window_title()
         self.set_tool("select")
@@ -1613,6 +2032,8 @@ class MainWindow(QMainWindow):
                 with open(self.current_filepath, "w", encoding="utf-8") as f:
                     json.dump(self.get_scene_json(), f, indent=4, ensure_ascii=False)
                 self.undo_stack.setClean()
+                self._clear_autosave_backup()
+                self._add_recent_file(self.current_filepath)
                 self.update_window_title()
                 self.statusBar().showMessage(f"保存しました: {self.current_filepath}", 5000)
                 return True
@@ -1648,6 +2069,8 @@ class MainWindow(QMainWindow):
             self.undo_stack.clear()
             self.undo_stack.setClean()
             self.current_filepath = path
+            self._clear_autosave_backup()
+            self._add_recent_file(path)
             self.update_window_title()
             self.zoom_fit()
             self.statusBar().showMessage(f"読み込みました: {path}", 5000)

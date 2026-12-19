@@ -1,16 +1,25 @@
+import base64
+from collections import deque
 import html
 import math
 import re
 import unicodedata
+import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
+import zlib
 
-from PyQt6.QtCore import Qt, QRectF, QPointF, QMarginsF
-from PyQt6.QtGui import QPainter, QImage, QPageSize, QPageLayout
-from PyQt6.QtPrintSupport import QPrinter
-from PyQt6.QtSvg import QSvgGenerator
-
-from graphics import GRID_SIZE, NodeItem, EdgeItem
+try:
+    from PyQt6.QtCore import Qt, QRectF, QPointF, QMarginsF
+    from PyQt6.QtGui import QPainter, QImage, QPageSize, QPageLayout
+    from PyQt6.QtPrintSupport import QPrinter
+    from PyQt6.QtSvg import QSvgGenerator
+    from graphics import GRID_SIZE, NodeItem, EdgeItem
+except ImportError:  # PyQt6 未導入の軽量テスト環境向けフォールバック
+    GRID_SIZE = 20
+    Qt = QRectF = QPointF = QMarginsF = None
+    QPainter = QImage = QPageSize = QPageLayout = None
+    QPrinter = QSvgGenerator = NodeItem = EdgeItem = None
 
 
 def _snap(val: float) -> float:
@@ -221,9 +230,9 @@ def export_excel_spec(data: dict, path: str):
         [n for n in nodes if in_degree.get(n["id"], 0) == 0],
         key=lambda n: (0 if n["type"] == "terminal" else 1, n["y"], n["x"]),
     )
-    queue = [n["id"] for n in roots]
+    queue = deque(n["id"] for n in roots)
     while queue:
-        curr_id = queue.pop(0)
+        curr_id = queue.popleft()
         if curr_id in visited or curr_id not in id_to_node:
             continue
         visited.add(curr_id)
@@ -306,10 +315,36 @@ def _clean_drawio_html(raw: str) -> str:
     return text.strip("\n")
 
 
+def _extract_drawio_graph_roots(root: ET.Element):
+    """
+    Draw.io の非圧縮 XML と圧縮形式（<diagram> 内が base64 + raw deflate + URL エンコード）の
+    両方から mxCell を含む XML ルート要素リストを抽出する。
+    """
+    if list(root.iter("mxCell")):
+        return [root]
+
+    roots = []
+    for diag in root.iter("diagram"):
+        raw = (diag.text or "").strip()
+        if not raw:
+            continue
+        try:
+            decoded_bytes = base64.b64decode(raw)
+            inflated = zlib.decompress(decoded_bytes, -15)
+            xml_text = urllib.parse.unquote(inflated.decode("utf-8"))
+            sub_root = ET.fromstring(xml_text)
+            if list(sub_root.iter("mxCell")):
+                roots.append(sub_root)
+        except Exception:
+            continue
+    return roots if roots else [root]
+
+
 def import_drawio_data(path: str) -> dict:
-    """Draw.io XML (.xml / .drawio) を読み込み、アプリ標準のシーン JSON 辞書に変換する"""
+    """Draw.io XML (.xml / .drawio 圧縮・非圧縮両対応) を読み込み、アプリ標準のシーン JSON 辞書に変換する"""
     tree = ET.parse(path)
     root = tree.getroot()
+    graph_roots = _extract_drawio_graph_roots(root)
 
     nodes = []
     edges = []
@@ -317,65 +352,66 @@ def import_drawio_data(path: str) -> dict:
     edge_cells = []
 
     # 1パス目: すべてのノード（vertex）を読み込み
-    for cell in root.iter("mxCell"):
-        cid = cell.get("id")
-        if not cid:
-            continue
-        if cell.get("vertex") == "1":
-            geom = cell.find("mxGeometry")
-            if geom is None:
+    for g_root in graph_roots:
+        for cell in g_root.iter("mxCell"):
+            cid = cell.get("id")
+            if not cid:
                 continue
-            x = float(geom.get("x", 0))
-            y = float(geom.get("y", 0))
-            w = max(40.0, float(geom.get("width", 100)))
-            h = max(30.0, float(geom.get("height", 50)))
-            style_str = cell.get("style", "")
-            style = _parse_drawio_style(style_str)
+            if cell.get("vertex") == "1":
+                geom = cell.find("mxGeometry")
+                if geom is None:
+                    continue
+                x = float(geom.get("x", 0))
+                y = float(geom.get("y", 0))
+                w = max(40.0, float(geom.get("width", 100)))
+                h = max(30.0, float(geom.get("height", 50)))
+                style_str = cell.get("style", "")
+                style = _parse_drawio_style(style_str)
 
-            ntype = "process"
-            if "rhombus" in style or style.get("shape") == "rhombus":
-                ntype = "decision"
-            elif "ellipse" in style or style.get("shape") == "ellipse" or (style.get("rounded") == "1" and style.get("arcSize") == "50"):
-                ntype = "terminal"
-            elif style.get("shape") == "parallelogram" or "parallelogram" in style_str:
-                ntype = "data"
-            elif "text" in style or style.get("fillColor") == "none" and style.get("strokeColor") == "none":
-                ntype = "text"
+                ntype = "process"
+                if "rhombus" in style or style.get("shape") == "rhombus":
+                    ntype = "decision"
+                elif "ellipse" in style or style.get("shape") == "ellipse" or (style.get("rounded") == "1" and style.get("arcSize") == "50"):
+                    ntype = "terminal"
+                elif style.get("shape") == "parallelogram" or "parallelogram" in style_str:
+                    ntype = "data"
+                elif "text" in style or style.get("fillColor") == "none" and style.get("strokeColor") == "none":
+                    ntype = "text"
 
-            bg_color = style.get("fillColor")
-            if bg_color in ("none", "default", True):
-                bg_color = None
-            text_color = style.get("fontColor")
-            if text_color in ("none", "default", True):
-                text_color = None
-            line_color = style.get("strokeColor")
-            if line_color in ("none", "default", True):
-                line_color = None
+                bg_color = style.get("fillColor")
+                if bg_color in ("none", "default", True):
+                    bg_color = None
+                text_color = style.get("fontColor")
+                if text_color in ("none", "default", True):
+                    text_color = None
+                line_color = style.get("strokeColor")
+                if line_color in ("none", "default", True):
+                    line_color = None
 
-            try:
-                font_size = int(float(style.get("fontSize", 9)))
-            except (TypeError, ValueError):
-                font_size = 9
+                try:
+                    font_size = int(float(style.get("fontSize", 9)))
+                except (TypeError, ValueError):
+                    font_size = 9
 
-            txt = _clean_drawio_html(cell.get("value", ""))
-            # Draw.io の座標は左上基準のため、中心座標へ変換して完全な互換性を確保
-            nodes.append({
-                "id": cid,
-                "type": ntype,
-                "x": x + w / 2.0,
-                "y": y + h / 2.0,
-                "w": w,
-                "h": h,
-                "text": txt,
-                "bg_color": bg_color,
-                "text_color": text_color,
-                "line_color": line_color,
-                "font": "ＭＳ ゴシック",
-                "font_size": font_size,
-            })
-            valid_ids.add(cid)
-        elif cell.get("edge") == "1":
-            edge_cells.append(cell)
+                txt = _clean_drawio_html(cell.get("value", ""))
+                # Draw.io の座標は左上基準のため、中心座標へ変換して完全な互換性を確保
+                nodes.append({
+                    "id": cid,
+                    "type": ntype,
+                    "x": x + w / 2.0,
+                    "y": y + h / 2.0,
+                    "w": w,
+                    "h": h,
+                    "text": txt,
+                    "bg_color": bg_color,
+                    "text_color": text_color,
+                    "line_color": line_color,
+                    "font": "ＭＳ ゴシック",
+                    "font_size": font_size,
+                })
+                valid_ids.add(cid)
+            elif cell.get("edge") == "1":
+                edge_cells.append(cell)
 
     # 2パス目: すべてのエッジを読み込み（定義順に関係なく確実に接続）
     for cell in edge_cells:
@@ -584,7 +620,7 @@ def export_mermaid(data: dict, path: str):
         f.write("\n".join(lines) + "\n")
 
 
-def _build_arrow_triangle_points(p_from: QPointF, p_tip: QPointF, line_width: int):
+def _build_arrow_triangle_points(p_from, p_tip, line_width: int):
     dx = p_tip.x() - p_from.x()
     dy = p_tip.y() - p_from.y()
     if abs(dx) < 1e-4 and abs(dy) < 1e-4:
@@ -596,12 +632,33 @@ def _build_arrow_triangle_points(p_from: QPointF, p_tip: QPointF, line_width: in
     return (p_tip, ap1, ap2)
 
 
+def _qcolor_to_dxf_true_color(qcolor) -> int:
+    return (qcolor.red() << 16) | (qcolor.green() << 8) | qcolor.blue()
+
+
 def export_dxf(scene, path: str, dxf_version: str = "R2010"):
-    """直角配線・テキストノード・両端矢印に完全対応した DXF ファイルを出力する"""
+    """直角配線・テキストノード・両端矢印・線種・色・レイヤーに完全対応した DXF ファイルを出力する"""
     import ezdxf  # 遅延インポート
 
-    doc = ezdxf.new(dxf_version)
+    doc = ezdxf.new(dxf_version, setup=True)
     msp = doc.modelspace()
+
+    # レイヤーを分離して CAD 側で編集しやすくする
+    for layer_name in ("SHAPES", "EDGES", "TEXT"):
+        if layer_name not in doc.layers:
+            doc.layers.add(layer_name)
+
+    # 破線・点線の線種定義を確保
+    if "DASHED" not in doc.linetypes:
+        doc.linetypes.add("DASHED", pattern=[12.0, 8.0, -4.0])
+    if "DOTTED" not in doc.linetypes:
+        doc.linetypes.add("DOTTED", pattern=[4.0, 1.0, -3.0])
+
+    linetype_map = {
+        "solid": "CONTINUOUS",
+        "dash": "DASHED",
+        "dot": "DOTTED",
+    }
 
     for item in scene.items():
         if scene.is_transient_item(item):
@@ -615,23 +672,38 @@ def export_dxf(scene, path: str, dxf_version: str = "R2010"):
                 local_pts = item.get_local_polygon_points()
                 coords = [(x + p.x(), y - p.y()) for p in local_pts]
                 if coords:
-                    msp.add_lwpolyline(coords, close=True)
+                    node_attrs = {"layer": "SHAPES"}
+                    pen_color = item.default_pen.color() if hasattr(item, "default_pen") else None
+                    if pen_color and pen_color.isValid():
+                        node_attrs["true_color"] = _qcolor_to_dxf_true_color(pen_color)
+                    msp.add_lwpolyline(coords, close=True, dxfattribs=node_attrs)
 
             if item.raw_text:
                 text_h = max(8.0, float(item.font_size) * 1.3)
                 line_step = text_h * 1.35
                 ls = item.raw_text.split("\n")
                 sy = y + (len(ls) - 1) * (line_step / 2.0)
+                txt_attrs = {"height": text_h, "layer": "TEXT"}
+                if item.text_color and item.text_color.isValid():
+                    txt_attrs["true_color"] = _qcolor_to_dxf_true_color(item.text_color)
                 for i, l in enumerate(ls):
-                    msp.add_text(l, dxfattribs={"height": text_h}).set_placement(
+                    msp.add_text(l, dxfattribs=txt_attrs).set_placement(
                         (x, sy - i * line_step),
                         align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER,
                     )
 
         elif isinstance(item, EdgeItem):
+            edge_attrs = {
+                "layer": "EDGES",
+                "linetype": linetype_map.get(item.line_style, "CONTINUOUS"),
+            }
+            edge_color = item.default_pen.color() if hasattr(item, "default_pen") else None
+            if edge_color and edge_color.isValid():
+                edge_attrs["true_color"] = _qcolor_to_dxf_true_color(edge_color)
+
             pts = item.get_polyline_points(clipped=True)
             for i in range(len(pts) - 1):
-                msp.add_line((pts[i].x(), -pts[i].y()), (pts[i + 1].x(), -pts[i + 1].y()))
+                msp.add_line((pts[i].x(), -pts[i].y()), (pts[i + 1].x(), -pts[i + 1].y()), dxfattribs=edge_attrs)
 
             if item.raw_text:
                 base = item.get_auto_text_pos()
@@ -644,22 +716,31 @@ def export_dxf(scene, path: str, dxf_version: str = "R2010"):
                     ls = item.raw_text.split("\n")
                     sy = my + (len(ls) - 1) * (line_step / 2.0)
                     for i, l in enumerate(ls):
-                        msp.add_text(l, dxfattribs={"height": text_h}).set_placement(
+                        msp.add_text(l, dxfattribs={"height": text_h, "layer": "TEXT"}).set_placement(
                             (mx, sy - i * line_step),
                             align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER,
                         )
 
+            arrow_attrs = {"layer": "EDGES"}
+            if "true_color" in edge_attrs:
+                arrow_attrs["true_color"] = edge_attrs["true_color"]
+
             if item.arrow in ("end", "both") and hasattr(item, "arrow_p1") and hasattr(item, "arrow_p2"):
                 tri = _build_arrow_triangle_points(item.arrow_p1, item.arrow_p2, item.line_width)
                 if tri:
-                    msp.add_lwpolyline([(p.x(), -p.y()) for p in tri], close=True)
+                    msp.add_lwpolyline([(p.x(), -p.y()) for p in tri], close=True, dxfattribs=arrow_attrs)
 
             if item.arrow in ("start", "both") and hasattr(item, "start_arrow_p1") and hasattr(item, "start_arrow_p2"):
                 tri = _build_arrow_triangle_points(item.start_arrow_p1, item.start_arrow_p2, item.line_width)
                 if tri:
-                    msp.add_lwpolyline([(p.x(), -p.y()) for p in tri], close=True)
+                    msp.add_lwpolyline([(p.x(), -p.y()) for p in tri], close=True, dxfattribs=arrow_attrs)
 
     doc.saveas(path)
+
+
+def _sanitize_jwcad_text(line: str) -> str:
+    """Jw_cad クリップボード形式の ch コマンドで構文崩れを起こす文字を安全に整形する"""
+    return line.replace("\r", "").replace('"', "”")
 
 
 def build_jwcad_text(scene) -> str:
@@ -688,8 +769,9 @@ def build_jwcad_text(scene) -> str:
                 ls = item.raw_text.split("\n")
                 sy = y + (len(ls) - 1) * 7.5
                 for i, l in enumerate(ls):
-                    wc = sum(2 if unicodedata.east_asian_width(c) in "FWA" else 1 for c in l)
-                    td.append(f'ch {x - wc * 2.5} {sy - i * 15 - 6.0} 10 0 "{l}')
+                    safe_l = _sanitize_jwcad_text(l)
+                    wc = sum(2 if unicodedata.east_asian_width(c) in "FWA" else 1 for c in safe_l)
+                    td.append(f'ch {x - wc * 2.5} {sy - i * 15 - 6.0} 10 0 "{safe_l}')
 
         elif isinstance(item, EdgeItem):
             pts = item.get_polyline_points(clipped=True)
@@ -705,8 +787,9 @@ def build_jwcad_text(scene) -> str:
                     ls = item.raw_text.split("\n")
                     sy = my + (len(ls) - 1) * 6.0
                     for i, l in enumerate(ls):
-                        wc = sum(2 if unicodedata.east_asian_width(c) in "FWA" else 1 for c in l)
-                        td.append(f'ch {mx - wc * 2.5} {sy - i * 12 - 5.0} 10 0 "{l}')
+                        safe_l = _sanitize_jwcad_text(l)
+                        wc = sum(2 if unicodedata.east_asian_width(c) in "FWA" else 1 for c in safe_l)
+                        td.append(f'ch {mx - wc * 2.5} {sy - i * 12 - 5.0} 10 0 "{safe_l}')
 
             if item.arrow in ("end", "both") and hasattr(item, "arrow_p1") and hasattr(item, "arrow_p2"):
                 tri = _build_arrow_triangle_points(item.arrow_p1, item.arrow_p2, item.line_width)
@@ -747,6 +830,8 @@ def export_scene_visual(scene, path: str, data: dict, dxf_version: str = "R2010"
             img = QImage(img_w, img_h, QImage.Format.Format_ARGB32)
             img.fill(Qt.GlobalColor.white)
             painter = QPainter(img)
+            if not painter.isActive():
+                raise IOError("画像描画コンテキストの初期化に失敗しました。")
             try:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
@@ -762,6 +847,8 @@ def export_scene_visual(scene, path: str, data: dict, dxf_version: str = "R2010"
             gen.setSize(padded.size().toSize())
             gen.setViewBox(QRectF(0, 0, padded.width(), padded.height()))
             painter = QPainter(gen)
+            if not painter.isActive():
+                raise IOError("SVGファイルへの書き込みを開始できませんでした。別のアプリで開いていないか確認してください。")
             try:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 scene.render(painter, QRectF(0, 0, padded.width(), padded.height()), padded)
@@ -779,6 +866,8 @@ def export_scene_visual(scene, path: str, data: dict, dxf_version: str = "R2010"
             )
             printer.setPageLayout(layout)
             painter = QPainter(printer)
+            if not painter.isActive():
+                raise IOError("PDFファイルへの書き込みを開始できませんでした。別のアプリで開いていないか確認してください。")
             try:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 scene.render(painter, QRectF(printer.pageRect(QPrinter.Unit.DevicePixel)), padded)

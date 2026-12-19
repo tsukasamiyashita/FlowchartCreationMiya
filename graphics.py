@@ -20,6 +20,14 @@ from theme import (
     LIGHT_BORDER_COLOR, LIGHT_TEXT_COLOR, LIGHT_ACCENT_COLOR,
     LIGHT_HIGHLIGHT_COLOR, NODE_DEFAULT_COLORS, NODE_DEFAULT_LINE_COLORS
 )
+from routing import (
+    get_diamond_anchors as _compute_diamond_anchors,
+    get_decision_side_order as _get_decision_side_order,
+    assign_decision_outgoing_sides as _assign_decision_sides_core,
+    compute_parallel_offset as _compute_parallel_offset,
+    build_edge_polyline as _build_edge_polyline,
+    compute_polyline_label_pos as _compute_polyline_label_pos,
+)
 
 GRID_SIZE = 20
 MIN_NODE_W = 40
@@ -117,8 +125,9 @@ class SceneStateCommand(QUndoCommand):
     def __init__(self, main_window, old_state, new_state, description):
         super().__init__(description)
         self.main_window = main_window
-        self.old_state = copy.deepcopy(old_state)
-        self.new_state = copy.deepcopy(new_state)
+        # 呼び出し元で独立した状態辞書を受け取るため、不要な重複 deepcopy を避ける
+        self.old_state = old_state
+        self.new_state = new_state
         self.is_first_redo = True
 
     def undo(self):
@@ -146,6 +155,7 @@ class FlowchartView(QGraphicsView):
         self.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
+        self.setCacheMode(QGraphicsView.CacheModeFlag.CacheBackground)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
@@ -158,6 +168,7 @@ class FlowchartView(QGraphicsView):
         self._space_pressed = False
         self._pan_start = QPointF()
         self._saved_cursor = None
+        self._last_cursor_xy = None
 
     def current_zoom(self) -> float:
         return self.transform().m11()
@@ -243,7 +254,10 @@ class FlowchartView(QGraphicsView):
         scene = self.scene()
         if scene and hasattr(scene, "main_window"):
             scene_pos = self.mapToScene(event.position().toPoint())
-            scene.main_window.update_cursor_pos_label(scene_pos)
+            xy = (int(round(scene_pos.x())), int(round(scene_pos.y())))
+            if xy != self._last_cursor_xy:
+                self._last_cursor_xy = xy
+                scene.main_window.update_cursor_pos_label(scene_pos)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -454,9 +468,15 @@ class NodeGroupItem(QGraphicsItemGroup):
             snap = getattr(self.scene(), "snap_enabled", True)
             return QPointF(snap_to_grid(value.x(), snap), snap_to_grid(value.y(), snap))
         elif change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            edges_to_update = set()
             for child in self.childItems():
                 if isinstance(child, NodeItem):
-                    child.update_connected_edges()
+                    edges_to_update.update(child.edges)
+                    for e in child.edges:
+                        if e.source_node and e.source_node.node_type == "decision":
+                            edges_to_update.update(e.source_node.edges)
+            for edge in edges_to_update:
+                edge.update_position()
         return super().itemChange(change, value)
 
     def paint(self, painter, option, widget=None):
@@ -556,14 +576,8 @@ class NodeItem(QGraphicsPathItem):
     def get_diamond_anchors(self) -> dict:
         """ひし形（decision）の4つの角（上・右・下・左）のシーン座標を返す"""
         pos = self.scenePos()
-        dw = self.w / 2.0 + 10.0
-        dh = self.h / 2.0 + 10.0
-        return {
-            "top": QPointF(pos.x(), pos.y() - dh),
-            "right": QPointF(pos.x() + dw, pos.y()),
-            "bottom": QPointF(pos.x(), pos.y() + dh),
-            "left": QPointF(pos.x() - dw, pos.y()),
-        }
+        raw = _compute_diamond_anchors(pos.x(), pos.y(), self.w, self.h)
+        return {side: QPointF(x, y) for side, (x, y) in raw.items()}
 
     def _rebuild_polygon_cache(self):
         hw, hh = self.w / 2.0, self.h / 2.0
@@ -735,7 +749,13 @@ class NodeItem(QGraphicsPathItem):
             self.edges.append(edge)
 
     def update_connected_edges(self):
+        # 自身に接続された線に加え、分岐（ひし形）の接続先が動いた場合は同じひし形の他分岐線も再計算する
+        edges_to_update = set(self.edges)
         for edge in list(self.edges):
+            src = edge.source_node
+            if src is not None and src is not self and src.node_type == "decision":
+                edges_to_update.update(src.edges)
+        for edge in edges_to_update:
             edge.update_position()
 
     def boundingRect(self):
@@ -836,7 +856,15 @@ class WaypointItem(QGraphicsEllipseItem):
             snap = getattr(self.scene(), "snap_enabled", True)
             return QPointF(snap_to_grid(value.x(), snap), snap_to_grid(value.y(), snap))
         elif change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
-            self.edge.update_position()
+            if (
+                self.edge.source_node
+                and self.edge.source_node.node_type == "decision"
+                and self.edge.waypoints
+                and self.edge.waypoints[0] is self
+            ):
+                self.edge.source_node.update_connected_edges()
+            else:
+                self.edge.update_position()
         return super().itemChange(change, value)
 
     def paint(self, painter, option, widget=None):
@@ -953,37 +981,8 @@ def clip_line_to_node(p_start: QPointF, p_end: QPointF, node: NodeItem) -> QPoin
     return best_p if found else p_end
 
 
-_DECISION_SIDES = ("top", "right", "bottom", "left")
-_DECISION_SIDE_ANGLES = {
-    "top": -math.pi / 2.0,
-    "right": 0.0,
-    "bottom": math.pi / 2.0,
-    "left": math.pi,
-}
-
-
-def _angle_diff(a: float, b: float) -> float:
-    """2つの角度（ラジアン）の最小絶対差 [0, pi] を返す"""
-    diff = abs(a - b) % (2.0 * math.pi)
-    return 2.0 * math.pi - diff if diff > math.pi else diff
-
-
-def _get_decision_side_order(dx: float, dy: float):
-    """方向ベクトル (dx, dy) に対するひし形の4つの角の優先順位リストを返す"""
-    if abs(dx) < 1e-4 and abs(dy) < 1e-4:
-        return ["bottom", "right", "left", "top"]
-    ang = math.atan2(dy, dx)
-    return sorted(_DECISION_SIDES, key=lambda s: _angle_diff(ang, _DECISION_SIDE_ANGLES[s]))
-
-
 def _assign_decision_outgoing_sides(decision_node: NodeItem, current_edge=None) -> dict:
-    """
-    ひし形ノードから出るすべての接続線に対し、一般的なフローチャートのルールに沿って
-    重複しにくいように4つの角（top / right / bottom / left）を割り当てる。
-    """
-    pos = decision_node.scenePos()
-    dw = decision_node.w / 2.0 + 10.0
-
+    """ひし形ノードから出るすべての接続線に対し、重複しにくい4角割り当てを返す"""
     outgoing = [
         e for e in decision_node.edges
         if isinstance(e, EdgeItem) and e.source_node is decision_node and e.target_node is not None
@@ -994,62 +993,12 @@ def _assign_decision_outgoing_sides(decision_node: NodeItem, current_edge=None) 
     if not outgoing:
         return {}
 
-    # 各エッジの方向ベクトルと希望順位を計算
-    info = {}
+    pos = decision_node.scenePos()
+    targets = []
     for e in outgoing:
-        target_pt = e.waypoints[0].scenePos() if e.waypoints else e.target_node.scenePos()
-        dx = target_pt.x() - pos.x()
-        dy = target_pt.y() - pos.y()
-        ang = math.atan2(dy, dx) if (abs(dx) >= 1e-4 or abs(dy) >= 1e-4) else math.pi / 2.0
-        order = _get_decision_side_order(dx, dy)
-        info[e] = (dx, dy, ang, order)
-
-    # 1本のみの場合は最も近い角をそのまま使用
-    if len(outgoing) == 1:
-        e = outgoing[0]
-        return {e: info[e][3][0]}
-
-    # 複数エッジで同じ垂直角（bottom / top）が競合し、
-    # 左右に分かれており十分横方向にも離れている場合は左右対称に left / right を優先する
-    preferred_override = {}
-    horiz_threshold = max(40.0, dw * 0.5)
-    for v_side in ("bottom", "top"):
-        contenders = [e for e in outgoing if info[e][3][0] == v_side]
-        if len(contenders) >= 2:
-            centered = [e for e in contenders if abs(info[e][0]) < horiz_threshold]
-            lefts = [e for e in contenders if info[e][0] <= -horiz_threshold]
-            rights = [e for e in contenders if info[e][0] >= horiz_threshold]
-            if not centered and lefts and rights:
-                # 最も左のものを left、最も右のものを right に寄せる
-                for e in lefts:
-                    preferred_override[e] = ["left", v_side, "right", "top" if v_side == "bottom" else "bottom"]
-                for e in rights:
-                    preferred_override[e] = ["right", v_side, "left", "top" if v_side == "bottom" else "bottom"]
-
-    # 第1希望の角との角度差が小さいエッジから確定して衝突を回避
-    def sort_key(e):
-        dx, dy, ang, order = info[e]
-        first = preferred_override[e][0] if e in preferred_override else order[0]
-        return (_angle_diff(ang, _DECISION_SIDE_ANGLES[first]), id(e))
-
-    ordered_edges = sorted(outgoing, key=sort_key)
-    used_sides = set()
-    assigned = {}
-
-    for e in ordered_edges:
-        _, _, _, order = info[e]
-        candidates = preferred_override.get(e, order)
-        chosen = None
-        for s in candidates:
-            if s not in used_sides:
-                chosen = s
-                break
-        if chosen is None:
-            chosen = candidates[0]
-        assigned[e] = chosen
-        used_sides.add(chosen)
-
-    return assigned
+        pt = e.waypoints[0].scenePos() if e.waypoints else e.target_node.scenePos()
+        targets.append((e, pt.x(), pt.y()))
+    return _assign_decision_sides_core(pos.x(), pos.y(), decision_node.w, targets)
 
 
 class EdgeItem(QGraphicsPathItem):
@@ -1074,6 +1023,8 @@ class EdgeItem(QGraphicsPathItem):
         self.waypoints = []
         self._drag_start_pos = None
         self._potential_waypoint_index = -1
+        self._cached_shape = None
+        self._cached_clipped_pts = []
 
         self.line_width = int(width)
         self.line_style = style
@@ -1131,9 +1082,11 @@ class EdgeItem(QGraphicsPathItem):
         return super().boundingRect().adjusted(-18, -18, 18, 18)
 
     def shape(self):
-        stroker = QPainterPathStroker()
-        stroker.setWidth(max(16, self.line_width + 12))
-        return stroker.createStroke(self.path())
+        if self._cached_shape is None:
+            stroker = QPainterPathStroker()
+            stroker.setWidth(max(16, self.line_width + 12))
+            self._cached_shape = stroker.createStroke(self.path())
+        return self._cached_shape
 
     def _set_label_html(self, text: str):
         self.raw_text = text
@@ -1177,7 +1130,10 @@ class EdgeItem(QGraphicsPathItem):
             if scene and hasattr(scene, "items_ref"):
                 scene.items_ref.discard(wp)
         self.waypoints.clear()
-        self.update_position()
+        if self.source_node and self.source_node.node_type == "decision":
+            self.source_node.update_connected_edges()
+        else:
+            self.update_position()
 
     def _resolve_decision_source_side(self):
         if not self.source_node or self.source_node.node_type != "decision":
@@ -1210,85 +1166,60 @@ class EdgeItem(QGraphicsPathItem):
         )
         return p_start, p_end, src_side, tgt_side
 
+    def _get_parallel_offset(self) -> float:
+        """同一ノードペア間に複数本（双方向・多重接続）がある場合の平行オフセットを返す"""
+        if not self.source_node or not self.target_node or self.waypoints:
+            return 0.0
+        a, b = self.source_node, self.target_node
+        pair_edges = []
+        seen = set()
+        for e in a.edges:
+            if not isinstance(e, EdgeItem) or e in seen or e.waypoints:
+                continue
+            if (e.source_node is a and e.target_node is b) or (e.source_node is b and e.target_node is a):
+                pair_edges.append(e)
+                seen.add(e)
+        if self not in seen:
+            pair_edges.append(self)
+        if len(pair_edges) <= 1:
+            return 0.0
+
+        # 安定した並び順（向き→生成順）でオフセット位置を決定
+        pair_edges.sort(key=lambda e: (0 if e.source_node.node_id <= e.target_node.node_id else 1, id(e)))
+        idx = pair_edges.index(self)
+        offset = _compute_parallel_offset(idx, len(pair_edges), spacing=18.0)
+        # 直線配線は始終点ベクトルで法線が反転するため、逆向きエッジの符号を反転して確実に分離する
+        if self.routing != "orthogonal" and self.source_node.node_id > self.target_node.node_id:
+            offset = -offset
+        return offset
+
     def get_polyline_points(self, clipped: bool = False):
         """
         画面描画・DXF出力・Jw_cadコピーで共通利用するエッジのポリライン頂点列を返す。
-        直線配線・直角配線・ウェイポイント・ひし形の角接続を一貫処理する。
+        直線配線・直角配線・ウェイポイント・ひし形の角接続・多重接続分離を一貫処理する。
         """
         if not self.source_node or not self.target_node:
             return []
 
         p_start, p_end, src_side, tgt_side = self._get_edge_endpoints()
         raw_pts = (
-            [p_start]
-            + [wp.scenePos() for wp in self.waypoints]
-            + [p_end]
+            [(p_start.x(), p_start.y())]
+            + [(wp.scenePos().x(), wp.scenePos().y()) for wp in self.waypoints]
+            + [(p_end.x(), p_end.y())]
         )
 
-        expanded = [raw_pts[0]]
         min_v_clearance = (self.source_node.h + self.target_node.h) / 2.0 + 16.0
-        for i in range(1, len(raw_pts)):
-            p1 = raw_pts[i - 1]
-            p2 = raw_pts[i]
-            if self.routing == "orthogonal":
-                dx = abs(p2.x() - p1.x())
-                dy = abs(p2.y() - p1.y())
-                if dx > 1e-3 and dy > 1e-3:
-                    is_first_seg = (i == 1)
-                    is_last_seg = (i == len(raw_pts) - 1)
-                    # ひし形の左右の角から出発する場合は水平方向に出してから折る
-                    if is_first_seg and src_side in ("left", "right"):
-                        moving_outward = (
-                            (src_side == "right" and p2.x() > p1.x() + 1.0)
-                            or (src_side == "left" and p2.x() < p1.x() - 1.0)
-                        )
-                        if moving_outward:
-                            if is_last_seg and (
-                                (dy < min_v_clearance and dx > dy)
-                                or tgt_side in ("left", "right")
-                            ):
-                                mid_x = (p1.x() + p2.x()) / 2.0
-                                expanded.append(QPointF(mid_x, p1.y()))
-                                expanded.append(QPointF(mid_x, p2.y()))
-                            else:
-                                # L字型: 左右の角から水平に進み、終点の上（または下）へ垂直に折れる
-                                expanded.append(QPointF(p2.x(), p1.y()))
-                        else:
-                            # 角の外側へ少し逃がしてから迂回する
-                            stub = 24.0 if src_side == "right" else -24.0
-                            out_x = p1.x() + stub
-                            mid_y = (p1.y() + p2.y()) / 2.0
-                            expanded.append(QPointF(out_x, p1.y()))
-                            expanded.append(QPointF(out_x, mid_y))
-                            expanded.append(QPointF(p2.x(), mid_y))
-                    # ひし形の上下の角から出発する場合は垂直方向に出してから折る
-                    elif is_first_seg and src_side in ("top", "bottom"):
-                        mid_y = (p1.y() + p2.y()) / 2.0
-                        expanded.append(QPointF(p1.x(), mid_y))
-                        expanded.append(QPointF(p2.x(), mid_y))
-                    # ひし形の左右の角へ到着する場合
-                    elif is_last_seg and tgt_side in ("left", "right"):
-                        expanded.append(QPointF(p1.x(), p2.y()))
-                    else:
-                        # 縦方向に十分な間隔がない横配置時は「横→縦→横」に折り曲げて矢印の埋没を防ぐ
-                        use_horizontal_first = (
-                            len(raw_pts) == 2 and dy < min_v_clearance and dx > dy
-                        )
-                        if use_horizontal_first:
-                            mid_x = (p1.x() + p2.x()) / 2.0
-                            expanded.append(QPointF(mid_x, p1.y()))
-                            expanded.append(QPointF(mid_x, p2.y()))
-                        else:
-                            mid_y = (p1.y() + p2.y()) / 2.0
-                            expanded.append(QPointF(p1.x(), mid_y))
-                            expanded.append(QPointF(p2.x(), mid_y))
-            expanded.append(p2)
+        parallel_offset = self._get_parallel_offset()
 
-        # 連続する重複頂点を除去（矢印角度計算の0除算防止）
-        dedup = [expanded[0]]
-        for pt in expanded[1:]:
-            if (pt - dedup[-1]).manhattanLength() > 1e-3:
-                dedup.append(pt)
+        poly_tuples = _build_edge_polyline(
+            raw_pts,
+            routing=self.routing,
+            src_side=src_side,
+            tgt_side=tgt_side,
+            min_v_clearance=min_v_clearance,
+            parallel_offset=parallel_offset,
+        )
+        dedup = [QPointF(x, y) for x, y in poly_tuples]
 
         if len(dedup) < 2:
             return dedup
@@ -1306,12 +1237,17 @@ class EdgeItem(QGraphicsPathItem):
     def get_auto_text_pos(self):
         if not self.source_node or not self.target_node:
             return None
-        path = self.path()
-        if path.isEmpty():
+        pts = self._cached_clipped_pts if len(self._cached_clipped_pts) >= 2 else self.get_polyline_points(clipped=True)
+        if len(pts) < 2:
             return QPointF(0, 0)
-        c = path.pointAtPercent(0.5)
         r = self.text_item.boundingRect()
-        return QPointF(c.x() - r.width() / 2.0, c.y() - r.height() / 2.0 - 14)
+        x, y = _compute_polyline_label_pos(
+            [(p.x(), p.y()) for p in pts],
+            label_w=r.width(),
+            label_h=r.height(),
+            src_is_decision=(self.source_node.node_type == "decision"),
+        )
+        return QPointF(x, y)
 
     def update_position(self):
         if not self.source_node or not self.target_node:
@@ -1319,6 +1255,7 @@ class EdgeItem(QGraphicsPathItem):
         self.prepareGeometryChange()
 
         pts = self.get_polyline_points(clipped=True)
+        self._cached_clipped_pts = pts
         path = QPainterPath()
         if len(pts) >= 2:
             path.moveTo(pts[0])
@@ -1336,6 +1273,10 @@ class EdgeItem(QGraphicsPathItem):
             self.arrow_p2 = self.target_node.scenePos()
 
         self.setPath(path)
+        # パス更新時のみ当たり判定ストロークを再計算キャッシュ
+        stroker = QPainterPathStroker()
+        stroker.setWidth(max(16, self.line_width + 12))
+        self._cached_shape = stroker.createStroke(path)
 
         if self.raw_text:
             base = self.get_auto_text_pos()
@@ -1355,6 +1296,15 @@ class EdgeItem(QGraphicsPathItem):
         painter.setBrush(QBrush(color))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPolygon(QPolygonF([p_tip, ap1, ap2]))
+
+    def _get_straight_handle_points(self):
+        """直線モード時に中点ハンドルを配置する基準頂点列（クリップ済み）を返す"""
+        if len(self._cached_clipped_pts) >= 2:
+            # ウェイポイントがない多重オフセット線でも、始点・終点の見た目に合わせる
+            if not self.waypoints and len(self._cached_clipped_pts) == 4:
+                return [self._cached_clipped_pts[0], self._cached_clipped_pts[-1]]
+            return self._cached_clipped_pts
+        return self.get_polyline_points(clipped=True)
 
     def paint(self, painter, option, widget=None):
         painter.save()
@@ -1379,12 +1329,7 @@ class EdgeItem(QGraphicsPathItem):
         if self.isSelected() and self.routing != "orthogonal":
             painter.setPen(QPen(Qt.GlobalColor.white, 1.5))
             painter.setBrush(QBrush(QColor(LIGHT_ACCENT_COLOR)))
-            p_start, p_end, _, _ = self._get_edge_endpoints()
-            pts = (
-                [p_start]
-                + [wp.scenePos() for wp in self.waypoints]
-                + [p_end]
-            )
+            pts = self._get_straight_handle_points()
             for i in range(len(pts) - 1):
                 mid = QPointF((pts[i].x() + pts[i + 1].x()) / 2.0, (pts[i].y() + pts[i + 1].y()) / 2.0)
                 painter.drawEllipse(mid, 4.5, 4.5)
@@ -1405,12 +1350,7 @@ class EdgeItem(QGraphicsPathItem):
             return
         if event.button() == Qt.MouseButton.LeftButton and self.routing != "orthogonal":
             pos = event.scenePos()
-            p_start, p_end, _, _ = self._get_edge_endpoints()
-            pts = (
-                [p_start]
-                + [wp.scenePos() for wp in self.waypoints]
-                + [p_end]
-            )
+            pts = self._get_straight_handle_points()
             for i in range(len(pts) - 1):
                 mx = (pts[i].x() + pts[i + 1].x()) / 2.0
                 my = (pts[i].y() + pts[i + 1].y()) / 2.0
@@ -1444,7 +1384,7 @@ class EdgeItem(QGraphicsPathItem):
         self._potential_waypoint_index = -1
         super().mouseReleaseEvent(event)
 
-    def remove_waypoint(self, wp):
+    def remove_waypoint(self, wp, push_undo: bool = True):
         if wp in self.waypoints:
             self.waypoints.remove(wp)
             scene = self.scene()
@@ -1452,8 +1392,11 @@ class EdgeItem(QGraphicsPathItem):
                 scene.removeItem(wp)
             if scene and hasattr(scene, "items_ref"):
                 scene.items_ref.discard(wp)
-            self.update_position()
-            if scene and hasattr(scene, "main_window"):
+            if self.source_node and self.source_node.node_type == "decision":
+                self.source_node.update_connected_edges()
+            else:
+                self.update_position()
+            if push_undo and scene and hasattr(scene, "main_window"):
                 scene.main_window.push_undo_state("曲がり点を削除")
 
     def check_waypoint_straightness(self, wp):
@@ -1498,6 +1441,8 @@ class FlowchartScene(QGraphicsScene):
         self.snap_enabled = True
         self._drag_snapshot = None
         self._pending_single_select = None
+        self._minor_grid_pen = QPen(QColor(LIGHT_GRID_MINOR), 0)
+        self._major_grid_pen = QPen(QColor(LIGHT_GRID_MAJOR), 0)
 
         self.setBackgroundBrush(QBrush(QColor(LIGHT_CANVAS_BG)))
 
@@ -1645,6 +1590,11 @@ class FlowchartScene(QGraphicsScene):
             self.addItem(self.preview_edge_line)
 
         start = self.source_node.scenePos()
+        if self.source_node.node_type == "decision":
+            dx = pos.x() - start.x()
+            dy = pos.y() - start.y()
+            side = _get_decision_side_order(dx, dy)[0]
+            start = self.source_node.get_diamond_anchors()[side]
         self.preview_edge_line.setLine(QLineF(start, pos))
         self.preview_edge_line.show()
 
@@ -1760,6 +1710,7 @@ class FlowchartScene(QGraphicsScene):
                         self.preview_items.append(node)
                         id_map[n["id"]] = node
 
+                    preview_edges = []
                     for e in self.main_window.clipboard_data.get("edges", []):
                         src, tgt = id_map.get(e["source"]), id_map.get(e["target"])
                         if src and tgt:
@@ -1797,7 +1748,10 @@ class FlowchartScene(QGraphicsScene):
                             tgt.add_edge(edge)
                             self.addItem(edge)
                             self.preview_items.append(edge)
-                            edge.update_position()
+                            preview_edges.append(edge)
+
+                    for edge in preview_edges:
+                        edge.update_position()
 
                 if pos is not None and self.main_window.clipboard_base_pos:
                     sx = snap_to_grid(pos.x(), self.snap_enabled)
@@ -1827,32 +1781,38 @@ class FlowchartScene(QGraphicsScene):
             return
 
         major_step = GRID_SIZE * 5
-        left = int(math.floor(rect.left() / GRID_SIZE) * GRID_SIZE)
-        top = int(math.floor(rect.top() / GRID_SIZE) * GRID_SIZE)
-        right = int(math.ceil(rect.right()))
-        bottom = int(math.ceil(rect.bottom()))
-
-        minor_lines = []
-        major_lines = []
+        r_left, r_top, r_right, r_bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+        left = int(math.floor(r_left / GRID_SIZE) * GRID_SIZE)
+        top = int(math.floor(r_top / GRID_SIZE) * GRID_SIZE)
+        right = int(math.ceil(r_right))
+        bottom = int(math.ceil(r_bottom))
         draw_minor = scale >= 0.55
 
-        for x in range(left, right + 1, GRID_SIZE):
-            if x % major_step == 0:
-                major_lines.append(QLineF(x, rect.top(), x, rect.bottom()))
-            elif draw_minor:
-                minor_lines.append(QLineF(x, rect.top(), x, rect.bottom()))
+        if draw_minor:
+            minor_lines = [
+                QLineF(x, r_top, x, r_bottom)
+                for x in range(left, right + 1, GRID_SIZE)
+                if x % major_step != 0
+            ] + [
+                QLineF(r_left, y, r_right, y)
+                for y in range(top, bottom + 1, GRID_SIZE)
+                if y % major_step != 0
+            ]
+            if minor_lines:
+                painter.setPen(self._minor_grid_pen)
+                painter.drawLines(minor_lines)
 
-        for y in range(top, bottom + 1, GRID_SIZE):
-            if y % major_step == 0:
-                major_lines.append(QLineF(rect.left(), y, rect.right(), y))
-            elif draw_minor:
-                minor_lines.append(QLineF(rect.left(), y, rect.right(), y))
-
-        if minor_lines:
-            painter.setPen(QPen(QColor(LIGHT_GRID_MINOR), 0))
-            painter.drawLines(minor_lines)
+        major_left = int(math.floor(r_left / major_step) * major_step)
+        major_top = int(math.floor(r_top / major_step) * major_step)
+        major_lines = [
+            QLineF(x, r_top, x, r_bottom)
+            for x in range(major_left, right + 1, major_step)
+        ] + [
+            QLineF(r_left, y, r_right, y)
+            for y in range(major_top, bottom + 1, major_step)
+        ]
         if major_lines:
-            painter.setPen(QPen(QColor(LIGHT_GRID_MAJOR), 0))
+            painter.setPen(self._major_grid_pen)
             painter.drawLines(major_lines)
 
     def _capture_positions_snapshot(self):

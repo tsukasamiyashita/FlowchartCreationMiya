@@ -1,6 +1,6 @@
 import qtawesome as qta
 from PyQt6.QtCore import Qt, QRectF, QPointF, QSize
-from PyQt6.QtGui import QColor, QPainter, QPen, QBrush, QPolygonF, QFont
+from PyQt6.QtGui import QColor, QPainter, QPen, QBrush, QPolygonF, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QStackedWidget, QScrollArea,
@@ -13,19 +13,21 @@ from theme import (
 )
 
 
-class _ShapePreviewWidget(QWidget):
-    """図形の種類タブ用のミニ図形プレビュー（アプリ本体の色・形と統一）"""
+class ShapePreviewWidget(QWidget):
+    """図形の種類プレビュー（アプリ本体の色・形と統一、解説パネル・ヘルプで共通利用）"""
 
-    def __init__(self, shape_type: str, parent=None):
+    def __init__(self, shape_type: str, width: int = 88, height: int = 52, parent=None):
         super().__init__(parent)
         self.shape_type = shape_type
-        self.setFixedSize(88, 52)
+        self.setFixedSize(width, height)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        w, h = 68.0, 34.0
+        w = self.width() * 0.76
+        h = self.height() * 0.64
         hw, hh = w / 2.0, h / 2.0
 
         fill_hex = NODE_DEFAULT_COLORS.get(self.shape_type)
@@ -35,23 +37,24 @@ class _ShapePreviewWidget(QWidget):
             pen = QPen(QColor("#94A3B8"), 1.2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(QRectF(cx - hw, cy - hh + 4, w, h - 8), 3, 3)
+            painter.drawRoundedRect(QRectF(cx - hw, cy - hh + 2, w, max(12.0, h - 4)), 3, 3)
             painter.setPen(QColor(LIGHT_TEXT_COLOR))
-            f = QFont("Meiryo", 10, QFont.Weight.Bold)
+            font_pt = 9 if self.width() < 60 else 10
+            f = QFont("Meiryo", font_pt, QFont.Weight.Bold)
             painter.setFont(f)
             painter.drawText(QRectF(0, 0, self.width(), self.height()), Qt.AlignmentFlag.AlignCenter, "ABC")
             return
 
         painter.setBrush(QBrush(QColor(fill_hex)))
-        pen = QPen(QColor(stroke_hex), 1.8)
+        pen = QPen(QColor(stroke_hex), 1.6 if self.width() < 60 else 1.8)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
 
         if self.shape_type == "process":
             painter.drawRoundedRect(QRectF(cx - hw, cy - hh, w, h), 4, 4)
         elif self.shape_type == "decision":
-            dh = 20.0
-            dw = 34.0
+            dh = self.height() * 0.38
+            dw = self.width() * 0.40
             poly = QPolygonF([
                 QPointF(cx, cy - dh),
                 QPointF(cx + dw, cy),
@@ -60,7 +63,7 @@ class _ShapePreviewWidget(QWidget):
             ])
             painter.drawPolygon(poly)
         elif self.shape_type == "data":
-            skew = 12.0
+            skew = min(h * 0.4, w * 0.22)
             poly = QPolygonF([
                 QPointF(cx - hw + skew / 2.0, cy - hh),
                 QPointF(cx + hw + skew / 2.0, cy - hh),
@@ -264,6 +267,8 @@ class HelpDialog(QDialog):
 
         self.stack = QStackedWidget()
 
+        self._nav_icons_normal = []
+        self._nav_icons_active = []
         pages = [
             ("基本操作", "fa5s.mouse-pointer", self._build_basic_page()),
             ("図形の種類", "fa5s.shapes", self._build_shapes_page()),
@@ -272,7 +277,11 @@ class HelpDialog(QDialog):
             ("ショートカット", "fa5s.keyboard", self._build_shortcuts_page()),
         ]
         for label, icon_name, widget in pages:
-            item = QListWidgetItem(qta.icon(icon_name, color="#475569"), label)
+            ic_norm = qta.icon(icon_name, color="#475569")
+            ic_act = qta.icon(icon_name, color="#1D4ED8")
+            self._nav_icons_normal.append(ic_norm)
+            self._nav_icons_active.append(ic_act)
+            item = QListWidgetItem(ic_norm, label)
             self.nav_list.addItem(item)
             self.stack.addWidget(widget)
 
@@ -288,17 +297,10 @@ class HelpDialog(QDialog):
     def _on_nav_changed(self, row: int):
         if 0 <= row < self.stack.count():
             self.stack.setCurrentIndex(row)
-        # 選択項目のみアクセント色のアイコンに更新
-        icon_names = [
-            "fa5s.mouse-pointer",
-            "fa5s.shapes",
-            "fa5s.project-diagram",
-            "fa5s.file-export",
-            "fa5s.keyboard",
-        ]
+        # 事前キャッシュしたアイコンで高速に切り替え
         for i in range(self.nav_list.count()):
-            color = "#1D4ED8" if i == row else "#475569"
-            self.nav_list.item(i).setIcon(qta.icon(icon_names[i], color=color))
+            ic = self._nav_icons_active[i] if i == row else self._nav_icons_normal[i]
+            self.nav_list.item(i).setIcon(ic)
 
     def _build_header(self) -> QWidget:
         header = QFrame()
@@ -409,10 +411,10 @@ class HelpDialog(QDialog):
         col.setSpacing(3)
         t = QLabel(title)
         t.setStyleSheet("font-size: 13px; font-weight: bold; color: #1E293B; border: none;")
-        b = QLabel(body)
+        b = QLabel(f"<div style='line-height: 145%;'>{body}</div>")
         b.setWordWrap(True)
         b.setTextFormat(Qt.TextFormat.RichText)
-        b.setStyleSheet("font-size: 12px; color: #475569; line-height: 1.5; border: none;")
+        b.setStyleSheet("font-size: 12px; color: #475569; border: none;")
         col.addWidget(t)
         col.addWidget(b)
         row.addLayout(col, 1)
@@ -438,7 +440,7 @@ class HelpDialog(QDialog):
         col.setSpacing(3)
         t = QLabel(title)
         t.setStyleSheet("font-size: 13px; font-weight: bold; color: #1E293B; border: none;")
-        b = QLabel(body)
+        b = QLabel(f"<div style='line-height: 145%;'>{body}</div>")
         b.setWordWrap(True)
         b.setTextFormat(Qt.TextFormat.RichText)
         b.setStyleSheet("font-size: 12px; color: #475569; border: none;")
@@ -511,7 +513,7 @@ class HelpDialog(QDialog):
     def _build_shapes_page(self) -> QWidget:
         scroll, layout = self._make_scroll_page(
             "図形の種類と使い分け",
-            "フローチャートでよく使う5種類の図形を用意しています。カードをクリックしてそのまま配置できます。",
+            "フローチャートでよく使う5種類の図形を用意しています。画面右側の「図形の解説」パネルや上部ツールバーから選んで配置できます。",
         )
 
         shape_defs = [
@@ -529,7 +531,7 @@ class HelpDialog(QDialog):
             row.setContentsMargins(12, 10, 14, 10)
             row.setSpacing(12)
 
-            preview = _ShapePreviewWidget(stype)
+            preview = ShapePreviewWidget(stype)
             row.addWidget(preview)
 
             col = QVBoxLayout()
@@ -600,9 +602,9 @@ class HelpDialog(QDialog):
         ))
         layout.addWidget(self._make_info_card(
             "fa5s.exchange-alt", "#D97706",
-            "矢印の向き・反転・スタイル変更",
+            "矢印の向き・反転・双方向接続の自動分離",
             "終端は「なし」「終端矢印」「始端矢印」「両矢印」から選べます。<br>"
-            "線を右クリック →「矢印の向きを反転」で、接続方向をワンクリックで入れ替えられます。",
+            "線を右クリック →「矢印の向きを反転」で接続方向を入れ替えられます。同じ図形どうしを2本以上（往復など）でつないだ場合は、重ならないよう自動で平行に離して表示します。",
         ))
 
         layout.addStretch()
@@ -617,18 +619,20 @@ class HelpDialog(QDialog):
         features = [
             ("fa5s.sitemap", "#2563EB", "自動階層整列（縦・横）",
              "「配置」メニューから実行できます。分岐やループを含む図面も、重なりなく綺麗に整列します。"),
-            ("fa5s.object-group", "#7C3AED", "グループ化と整列・検索",
-             "複数図形を <b>Ctrl+G</b> でグループ化（<b>Ctrl+Shift+G</b> で解除）。<b>Ctrl+F</b> で図形内の文字を素早く検索できます。"),
-            ("fa5s.save", "#059669", "書式の既定値保存",
+            ("fa5s.object-group", "#7C3AED", "グループ化と整列・文字検索",
+             "複数図形を <b>Ctrl+G</b> でグループ化（<b>Ctrl+Shift+G</b> で解除）。<b>Ctrl+F</b> の検索バーで図形と線の文字を連続検索できます。"),
+            ("fa5s.history", "#2563EB", "最近使ったファイルと自動バックアップ",
+             "「ファイル」→「最近使ったファイル」から過去の図面をすぐ開けます。作業中の変更は自動で一時バックアップされ、万一の強制終了後も次回起動時に復元できます。"),
+            ("fa5s.sliders-h", "#059669", "書式の既定値保存",
              "お気に入りの色・フォント・線幅・ルートを設定し、ツールバーの「既定値として設定保存」を押すと次回起動時も引き継がれます。"),
             ("fa5s.print", "#334155", "印刷プレビュー・印刷（Ctrl+P）",
              "用紙サイズ・余白・拡大縮小率をリアルタイムで確認しながら印刷できます。選択範囲のみの印刷にも対応しています。"),
             ("fa5s.file-excel", "#16A34A", "Excel 仕様書の自動作成",
              "「ファイル」メニューから、フローの流れと分岐条件を表形式にまとめた Excel ファイル（.xlsx）を書き出せます。"),
             ("fa5s.drafting-compass", "#D97706", "CAD 連携（DXF / Jw_cad）",
-             "直角配線や矢印形状を保ったまま DXF 出力や、Jw_cad 用のクリップボードコピーができます。"),
+             "直角配線・矢印・線種・色・レイヤーを保ったまま DXF 出力や、Jw_cad 用のクリップボードコピーができます。"),
             ("fa5s.exchange-alt", "#0891B2", "Draw.io 互換・ドラッグ＆ドロップ読込",
-             "Draw.io 形式（.xml / .drawio）の入出力に対応。プロジェクト（.json）や Draw.io ファイルを画面へドロップして開けます。"),
+             "圧縮・非圧縮の Draw.io 形式（.xml / .drawio）の入出力に対応。プロジェクト（.json）や Draw.io ファイルを画面へドロップして開けます。"),
             ("fa5s.images", "#DB2777", "画像・文書・Mermaid 出力",
              "PNG / JPEG（高解像度）、SVG、PDF（ベクター形式）、Mermaid 形式（.md）へ書き出せます。"),
         ]
@@ -658,7 +662,7 @@ class HelpDialog(QDialog):
                 ("Ctrl + C / Ctrl + V", "コピー / 貼り付け"),
                 ("Ctrl + D", "選択中の図形を複製"),
                 ("Ctrl + A", "すべて選択"),
-                ("Ctrl + F", "図形内の文字を検索"),
+                ("Ctrl + F", "図形・線の文字を検索（検索バーを開く）"),
                 ("Ctrl + G / Ctrl + Shift + G", "グループ化 / グループ解除"),
                 ("Delete / Backspace", "選択中の項目を削除"),
                 ("矢印キー / Shift + 矢印キー", "図形の移動 / 細かい微調整"),
@@ -671,11 +675,12 @@ class HelpDialog(QDialog):
                 ("Space + 左ドラッグ", "キャンバスをパン移動"),
                 ("マウス中ボタンドラッグ", "キャンバスをパン移動"),
             ]),
-            ("ファイル操作", [
+            ("ファイル操作・ヘルプ", [
                 ("Ctrl + N", "新規作成"),
                 ("Ctrl + O", "ファイルを開く"),
                 ("Ctrl + S / Ctrl + Shift + S", "上書き保存 / 名前を付けて保存"),
                 ("Ctrl + P", "印刷プレビュー・印刷"),
+                ("F1", "使い方ガイドを開く"),
             ]),
         ]
 
@@ -716,3 +721,114 @@ class HelpDialog(QDialog):
 
         layout.addStretch()
         return scroll
+
+
+class AboutDialog(QDialog):
+    """アプリ本体と統一感のあるライトモード専用のバージョン情報ダイアログ"""
+
+    def __init__(self, parent=None, app_version: str = "", icon_path: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("バージョン情報 - FlowchartCreationMiya")
+        self.setFixedSize(460, 340)
+        self.setStyleSheet(
+            "QDialog { background-color: #F8FAFC; color: #1E293B; font-family: 'Segoe UI', 'Meiryo', sans-serif; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ヘッダーカード
+        hero = QFrame()
+        hero.setStyleSheet("QFrame { background-color: #FFFFFF; border-bottom: 1px solid #E2E8F0; }")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(22, 20, 22, 18)
+        hero_layout.setSpacing(14)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(56, 56)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setStyleSheet(
+            "background-color: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 12px;"
+        )
+        pm = QPixmap(icon_path) if icon_path else QPixmap()
+        if not pm.isNull():
+            icon_lbl.setPixmap(pm.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        else:
+            icon_lbl.setPixmap(qta.icon("fa5s.project-diagram", color="#2563EB").pixmap(28, 28))
+        hero_layout.addWidget(icon_lbl)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(4)
+        name_row = QHBoxLayout()
+        lbl_name = QLabel("FlowchartCreationMiya")
+        lbl_name.setStyleSheet("font-size: 18px; font-weight: bold; color: #0F172A; border: none;")
+        name_row.addWidget(lbl_name)
+        if app_version:
+            lbl_ver = QLabel(app_version)
+            lbl_ver.setStyleSheet(
+                "background-color: #DBEAFE; color: #1D4ED8; border: 1px solid #93C5FD; "
+                "border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: bold;"
+            )
+            name_row.addWidget(lbl_ver)
+        name_row.addStretch()
+
+        lbl_sub = QLabel("直感的に使える Windows 向けフローチャート作成ツール")
+        lbl_sub.setStyleSheet("font-size: 12px; color: #64748B; border: none;")
+        title_col.addLayout(name_row)
+        title_col.addWidget(lbl_sub)
+        hero_layout.addLayout(title_col, 1)
+        root.addWidget(hero)
+
+        # 特徴リスト
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(22, 16, 22, 16)
+        body_layout.setSpacing(8)
+
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame { background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px; }"
+        )
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(6)
+
+        highlights = [
+            "ひし形分岐の角自動接続・直角／直線配線・多重線分離に対応",
+            "自動階層整列（縦・横）・グループ編集・文字検索バー搭載",
+            "Excel 仕様書・Draw.io・DXF・Jw_cad・PDF・SVG・PNG 出力対応",
+            "常に視認性の高いライトモード専用デザイン＆自動バックアップ",
+        ]
+        for text in highlights:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            dot = QLabel()
+            dot.setPixmap(qta.icon("fa5s.check-circle", color="#2563EB").pixmap(13, 13))
+            dot.setStyleSheet("border: none;")
+            lbl = QLabel(text)
+            lbl.setStyleSheet("font-size: 12px; color: #334155; border: none;")
+            row.addWidget(dot)
+            row.addWidget(lbl, 1)
+            card_layout.addLayout(row)
+
+        body_layout.addWidget(card)
+        body_layout.addStretch()
+        root.addWidget(body, 1)
+
+        # フッター
+        footer = QFrame()
+        footer.setStyleSheet("QFrame { background-color: #FFFFFF; border-top: 1px solid #E2E8F0; }")
+        f_layout = QHBoxLayout(footer)
+        f_layout.setContentsMargins(20, 10, 20, 10)
+        f_layout.addStretch()
+        btn_close = QPushButton("閉じる")
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.setStyleSheet(
+            "QPushButton { background-color: #2563EB; color: #FFFFFF; border: none; "
+            "border-radius: 6px; padding: 7px 24px; font-size: 13px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #1D4ED8; }"
+        )
+        btn_close.clicked.connect(self.accept)
+        f_layout.addWidget(btn_close)
+        root.addWidget(footer)
