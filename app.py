@@ -5,13 +5,13 @@ import os
 import sys
 import uuid
 
-from PyQt6.QtCore import Qt, QPointF, QTranslator, QLibraryInfo
+from PyQt6.QtCore import Qt, QPointF, QTranslator, QLibraryInfo, pyqtSignal
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QCursor, QIcon, QKeySequence, QUndoStack
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QToolBar, QFileDialog, QMessageBox,
     QGraphicsItemGroup, QColorDialog, QLabel, QWidget, QVBoxLayout,
-    QHBoxLayout, QComboBox, QDoubleSpinBox, QPushButton, QGraphicsView,
-    QDockWidget, QInputDialog, QFrame
+    QHBoxLayout, QComboBox, QDoubleSpinBox, QGraphicsView,
+    QDockWidget, QInputDialog, QFrame, QScrollArea, QSizePolicy
 )
 
 import qtawesome as qta
@@ -24,12 +24,13 @@ from graphics import (
     WaypointItem, EdgeItem, NodeGroupItem, FlowchartScene
 )
 from print_dialog import CustomPrintPreviewDialog
+from help_dialog import HelpDialog
 from exporters import (
     compute_auto_layout, export_excel_spec, import_drawio_data,
     export_drawio_file, build_jwcad_text, export_scene_visual
 )
 
-APP_VERSION = "v1.5.0"
+APP_VERSION = "v1.6.0"
 APP_TITLE = f"FlowchartCreationMiya {APP_VERSION}"
 
 EXPORT_FILTERS = {
@@ -55,6 +56,11 @@ LINE_STYLE_ITEMS = [
     ("点線", "dot"),
 ]
 
+ROUTING_ITEMS = [
+    ("直角", "orthogonal"),
+    ("直線", "straight"),
+]
+
 
 def resource_path(relative_path: str) -> str:
     """開発時・PyInstaller実行時の両方で同梱リソースの絶対パスを安全に解決する"""
@@ -77,33 +83,39 @@ def install_japanese_translator(app: QApplication):
     app._ja_translators = translators
 
 
-class LegendCardButton(QPushButton):
+class LegendCardButton(QFrame):
     """クリックで対応する図形配置ツールに切り替えられる解説カード"""
+
+    clicked = pyqtSignal()
 
     def __init__(self, icon_name: str, title: str, desc: str, accent_bg: str, accent_border: str, on_click):
         super().__init__()
+        self._pressed = False
+        self.setObjectName("LegendCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFlat(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.setStyleSheet(
-            "QPushButton {"
+            "QFrame#LegendCard {"
             "  background-color: #FFFFFF;"
             "  border: 1px solid #E2E8F0;"
             "  border-radius: 8px;"
-            "  text-align: left;"
-            "  padding: 0px;"
             "}"
-            "QPushButton:hover {"
+            "QFrame#LegendCard:hover {"
             f"  background-color: {accent_bg};"
             f"  border: 1px solid {accent_border};"
             "}"
         )
+
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
         icon_box = QLabel()
-        icon_box.setFixedSize(32, 32)
+        icon_box.setFixedSize(34, 34)
         icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_box.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         icon_box.setStyleSheet(
             f"background-color: {accent_bg}; border: 1px solid {accent_border}; border-radius: 6px;"
         )
@@ -112,18 +124,41 @@ class LegendCardButton(QPushButton):
 
         txt_layout = QVBoxLayout()
         txt_layout.setContentsMargins(0, 0, 0, 0)
-        txt_layout.setSpacing(2)
+        txt_layout.setSpacing(3)
 
         lbl_title = QLabel(title)
-        lbl_title.setStyleSheet("font-size: 12px; font-weight: bold; color: #1E293B; background: transparent;")
+        lbl_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lbl_title.setStyleSheet(
+            "font-size: 13px; font-weight: bold; color: #1E293B; background: transparent; border: none;"
+        )
         lbl_desc = QLabel(desc)
         lbl_desc.setWordWrap(True)
-        lbl_desc.setStyleSheet("font-size: 11px; color: #64748B; background: transparent;")
+        lbl_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        lbl_desc.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lbl_desc.setStyleSheet(
+            "font-size: 11px; color: #64748B; background: transparent; border: none;"
+        )
         txt_layout.addWidget(lbl_title)
         txt_layout.addWidget(lbl_desc)
         layout.addLayout(txt_layout, 1)
 
         self.clicked.connect(on_click)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._pressed and event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = False
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -253,11 +288,26 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.cb_style.setCurrentIndex(idx)
 
+    def _select_routing(self, routing_value, legacy_default_to_orthogonal: bool = False):
+        # 新形式（"orthogonal" / "straight"）は厳密に復元
+        if isinstance(routing_value, str):
+            idx = self.cb_routing.findData(routing_value)
+            if idx < 0:
+                idx = self.cb_routing.findText(routing_value)
+            if idx >= 0:
+                self.cb_routing.setCurrentIndex(idx)
+            return
+        # 旧形式（settings.json の整数インデックス 0/1）は新既定の直角へ安全移行
+        if isinstance(routing_value, int) and legacy_default_to_orthogonal:
+            idx = self.cb_routing.findData("orthogonal")
+            if idx >= 0:
+                self.cb_routing.setCurrentIndex(idx)
+
     def get_current_edge_style_settings(self) -> dict:
         return {
             "width": int(self.cb_width.currentText()),
             "style": self.cb_style.currentData() or "solid",
-            "routing": self.cb_routing.currentData() or "straight",
+            "routing": self.cb_routing.currentData() or "orthogonal",
             "arrow": self.cb_arrow.currentData() or "end",
             "font": self.get_current_font_family(),
             "font_size": int(self.cb_font_size.currentText()),
@@ -290,7 +340,7 @@ class MainWindow(QMainWindow):
             "font": self.get_current_font_family(),
             "line_width": self.cb_width.currentText(),
             "line_style": self.cb_style.currentData() or "solid",
-            "routing": self.cb_routing.currentIndex(),
+            "routing": self.cb_routing.currentData() or "orthogonal",
             "arrow": self.cb_arrow.currentIndex(),
             "node_w": self.default_node_w,
             "node_h": self.default_node_h,
@@ -325,8 +375,8 @@ class MainWindow(QMainWindow):
                 self.cb_width.setCurrentText(str(settings["line_width"]))
             if "line_style" in settings:
                 self._select_line_style(settings["line_style"])
-            if "routing" in settings and 0 <= settings["routing"] < self.cb_routing.count():
-                self.cb_routing.setCurrentIndex(settings["routing"])
+            if "routing" in settings:
+                self._select_routing(settings["routing"], legacy_default_to_orthogonal=True)
             if "arrow" in settings and 0 <= settings["arrow"] < self.cb_arrow.count():
                 self.cb_arrow.setCurrentIndex(settings["arrow"])
             if "node_w" in settings:
@@ -369,7 +419,7 @@ class MainWindow(QMainWindow):
             self.cb_font_size.setCurrentText("9")
             self.cb_width.setCurrentText("2")
             self.cb_style.setCurrentIndex(0)
-            self.cb_routing.setCurrentIndex(0)
+            self._select_routing("orthogonal")
             self.cb_arrow.setCurrentIndex(1)
             self.default_node_w = 100.0
             self.default_node_h = 50.0
@@ -534,6 +584,7 @@ class MainWindow(QMainWindow):
             if not clear_scene:
                 node.setSelected(True)
 
+        created_edges = []
         for e in data.get("edges", []):
             src, tgt = id_map.get(e["source"]), id_map.get(e["target"])
             if src and tgt and src is not tgt:
@@ -563,9 +614,13 @@ class MainWindow(QMainWindow):
                 tgt.add_edge(edge)
                 self.scene.items_ref.add(edge)
                 self.scene.addItem(edge)
-                edge.update_position()
+                created_edges.append(edge)
                 if not clear_scene:
                     edge.setSelected(True)
+
+        # 全エッジ登録後にまとめて更新（ひし形の複数分岐の角割り当てを正確に反映）
+        for edge in created_edges:
+            edge.update_position()
 
         for g_cids in data.get("groups", []):
             g_items = [id_map[cid] for cid in g_cids if cid in id_map]
@@ -750,27 +805,8 @@ class MainWindow(QMainWindow):
         help_menu.addAction("バージョン情報(&A)", self.show_about)
 
     def show_usage(self):
-        msg = (
-            "【基本操作】\n"
-            "・図形の配置: ツールバーまたは右側の「図形の解説」カードを選び、キャンバスをクリック\n"
-            "  （数字キー 1〜7 でもツールを素早く切り替えできます）\n"
-            "・文字の編集: 図形や線をダブルクリック（Ctrl+Enter で決定）\n"
-            "・大きさの変更: 図形選択時の四隅ハンドルをドラッグ、または書式ツールバーの幅・高さで指定\n"
-            "・画面の移動: マウス中ボタンドラッグ、またはスペースキー＋左ドラッグ\n"
-            "・拡大・縮小: Ctrl+ホイール、Ctrl+0（全体表示）、Ctrl+1（100%表示）\n"
-            "・微調整移動: 図形を選択して矢印キー（Shift+矢印で細かい移動）\n"
-            "・線の変形: 直線の中点ハンドルをドラッグして曲がり点を作成（ダブルクリックで削除）\n"
-            "・右クリックメニュー: 図形・線・空白を右クリックして各種操作を実行\n"
-            "・操作の中止: Escキーで選択ツールに戻る／接続や貼り付けを中止\n\n"
-            "【便利な機能】\n"
-            "・元に戻す／やり直し: Ctrl+Z / Ctrl+Y\n"
-            "・コピー・貼り付け／複製: Ctrl+C / Ctrl+V / Ctrl+D\n"
-            "・文字を検索: Ctrl+F\n"
-            "・グループ化／解除: Ctrl+G / Ctrl+Shift+G\n"
-            "・自動階層整列（縦・横）／整列: 「配置」メニューから実行\n"
-            "・印刷プレビュー／Jw_cad連携／Excel仕様書作成／Draw.io入出力: 「ファイル」メニューから実行"
-        )
-        self._show_info("使い方", msg)
+        dialog = HelpDialog(self, app_version=APP_VERSION)
+        dialog.exec()
 
     def show_about(self):
         self._show_info(
@@ -810,8 +846,16 @@ class MainWindow(QMainWindow):
             layout.addWidget(card)
 
         layout.addStretch()
-        self.legend_dock.setWidget(widget)
-        self.legend_dock.setMinimumWidth(235)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("background-color: #F8FAFC; border: none;")
+        scroll.setWidget(widget)
+
+        self.legend_dock.setWidget(scroll)
+        self.legend_dock.setMinimumWidth(250)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.legend_dock)
 
     def init_toolbars(self):
@@ -918,9 +962,9 @@ class MainWindow(QMainWindow):
 
         tb_style.addWidget(QLabel(" ルート: "))
         self.cb_routing = QComboBox()
-        self.cb_routing.addItems(["直線", "直角"])
-        self.cb_routing.setItemData(0, "straight")
-        self.cb_routing.setItemData(1, "orthogonal")
+        for label, routing_key in ROUTING_ITEMS:
+            self.cb_routing.addItem(label, routing_key)
+        self.cb_routing.setCurrentIndex(0)
         self.cb_routing.currentIndexChanged.connect(self.change_edge_style)
         tb_style.addWidget(self.cb_routing)
 
@@ -1474,6 +1518,7 @@ class MainWindow(QMainWindow):
             if wp.edge not in edges:
                 wp.edge.remove_waypoint(wp)
 
+        affected_nodes = set()
         for e in edges:
             for wp in list(e.waypoints):
                 if wp.scene() == self.scene:
@@ -1484,9 +1529,16 @@ class MainWindow(QMainWindow):
                 e.source_node.edges.remove(e)
             if e in e.target_node.edges:
                 e.target_node.edges.remove(e)
+            if e.source_node not in nodes:
+                affected_nodes.add(e.source_node)
+            if e.target_node not in nodes:
+                affected_nodes.add(e.target_node)
             if e.scene() == self.scene:
                 self.scene.removeItem(e)
             self.scene.items_ref.discard(e)
+
+        for n in affected_nodes:
+            n.update_connected_edges()
 
         for n in nodes:
             if n is self.scene.source_node:
@@ -1547,6 +1599,9 @@ class MainWindow(QMainWindow):
         self.undo_stack.setClean()
         self.last_state = {"nodes": [], "edges": [], "groups": []}
         self.current_filepath = None
+        self.cb_routing.blockSignals(True)
+        self._select_routing("orthogonal")
+        self.cb_routing.blockSignals(False)
         self.update_window_title()
         self.set_tool("select")
         self.zoom_reset()
@@ -1709,7 +1764,7 @@ if __name__ == "__main__":
     # Windowsのタスクバーでアイコンを正しく表示させるための設定
     if sys.platform == "win32":
         import ctypes
-        myappid = "tsukasamiyashita.flowchartcreationmiya.v1.5.0"
+        myappid = "tsukasamiyashita.flowchartcreationmiya.v1.6.0"
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 
     app = QApplication(sys.argv)

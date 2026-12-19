@@ -1,4 +1,4 @@
-FlowchartCreationMiya v1.5.0
+FlowchartCreationMiya v1.6.0
 
 わかりやすい操作で本格的なフローチャートを作成できる Windows 向けデスクトップアプリです。
 面倒なインストールや事前準備は不要で、ダウンロードした実行ファイル（.exe）を開くだけですぐに使い始められます。
@@ -42,7 +42,7 @@ Windows の設定に関わらず、常に視認性の高い明るいライトモ
 
 ■ ダウンロードと実行方法
 
-1. GitHub の「Releases」ページ、または Actions の「Artifacts」から FlowchartCreationMiya-v1.5.0.exe をダウンロードします。
+1. GitHub の「Releases」ページ、または Actions の「Artifacts」から FlowchartCreationMiya-v1.6.0.exe をダウンロードします。
 2. ダウンロードした .exe ファイルをダブルクリックして起動します。
 
 ※ Windows Defender（SmartScreen）の青い警告画面が表示された場合
